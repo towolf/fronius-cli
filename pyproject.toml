@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fronius-cli"
+version = "0.2.0"
+description = "Zero-dependency terminal dashboard CLI for Fronius Symo GEN24 Plus inverters and BYD HV batteries"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+fronius = "fronius_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fronius_cli*"]
