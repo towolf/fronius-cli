@@ -32,6 +32,15 @@ def _u32_regs(val: int) -> list[int]:
     return [(val >> 16) & 0xFFFF, val & 0xFFFF]
 
 
+def _u64_regs(val: int) -> list[int]:
+    return [
+        (val >> 48) & 0xFFFF,
+        (val >> 32) & 0xFFFF,
+        (val >> 16) & 0xFFFF,
+        val & 0xFFFF,
+    ]
+
+
 def _i16_reg(val: int) -> int:
     return val & 0xFFFF
 
@@ -66,6 +75,26 @@ def _build_model_160_gen24() -> list[int]:
         + mod(3, "DC Charge", 680, 4120, 2800, 8950)
         + mod(4, "DC Discharge", 0, 4120, 0, 1120)
     )
+
+
+def _build_model_122() -> list[int]:
+    regs = [0xFFFF] * 44
+    regs[0] = 7  # PVConn
+    regs[1] = 7  # StorConn
+    regs[2] = 1  # ECPConn
+    regs[3:7] = _u64_regs(12345678)  # ActWh exact 64-bit counter
+    regs[42] = 20365  # Ris = 20.365 MOhm
+    regs[43] = _i16_reg(3)  # * 10^3
+    return regs
+
+
+def _build_model_123(*, limit_pct: int = 7000, enabled: int = 1) -> list[int]:
+    regs = [0xFFFF] * 24
+    regs[2] = 1  # Conn
+    regs[3] = limit_pct  # WMaxLimPct (scaled by -2 -> 70.00%)
+    regs[7] = enabled  # WMaxLim_Ena
+    regs[21] = _i16_reg(-2)  # WMaxLimPct_SF
+    return regs
 
 
 def _build_model_124() -> list[int]:
@@ -263,6 +292,8 @@ class TestSunSpecModbus(unittest.TestCase):
             [
                 (1, _build_common_model("Fronius", "Symo GEN24 10.0 Plus", "1.35.4-1", "34281904")),
                 (113, _build_model_113_float()),
+                (122, _build_model_122()),
+                (123, _build_model_123(limit_pct=7000, enabled=1)),
                 (160, _build_model_160_gen24()),
                 (124, _build_model_124()),
             ]
@@ -285,6 +316,15 @@ class TestSunSpecModbus(unittest.TestCase):
         self.assertAlmostEqual(snap.inverter.power_factor or 0, 0.99, places=3)
         self.assertAlmostEqual(snap.inverter.cabinet_temp_c or 0, 38.5)
         self.assertAlmostEqual(snap.inverter.heatsink_temp_c or 0, 42.0)
+        # Model 122 overrides Model 113 float32 WH with exact 64-bit ActWh and provides Ris
+        self.assertEqual(snap.inverter.energy_total_wh, 12345678.0)
+        self.assertAlmostEqual(snap.inverter.insulation_resistance_ohms or 0, 20365000.0)
+        self.assertEqual(snap.inverter.pv_conn, 7)
+        self.assertEqual(snap.inverter.storage_conn, 7)
+        self.assertEqual(snap.inverter.grid_conn, 1)
+        # Model 123 active power limit
+        self.assertAlmostEqual(snap.inverter.power_limit_pct or 0, 70.0)
+        self.assertIs(snap.inverter.power_limit_enabled, True)
         self.assertEqual(snap.inverter.status_text, "Running")
         self.assertEqual(len(snap.inverter.strings), 2)
         self.assertAlmostEqual(snap.inverter.strings[0].power_w or 0, 3770.0)

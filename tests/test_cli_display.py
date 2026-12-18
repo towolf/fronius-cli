@@ -18,11 +18,13 @@ from fronius_cli.config import CliConfig
 from fronius_cli.display import render_compact, render_dashboard, render_error_panel, vis_len
 from fronius_cli.models import (
     BatteryInfo,
+    DeviceStatus,
     InverterInfo,
     MeterInfo,
     MpptString,
     PhaseMetrics,
     PowerFlow,
+    ServiceEvent,
     SystemSnapshot,
 )
 
@@ -249,6 +251,7 @@ class TestCliAndDisplay(unittest.TestCase):
                 if color:
                     self.assertIn("\ue0b6", rendered)  # Powerline rounded pill left cap
                     self.assertIn("\ue0b4", rendered)  # Powerline rounded pill right cap
+                    self.assertIn("\x1b[1;97;42m RUNNING \x1b[0m", rendered)  # Bold white on green pill
                 for line in rendered.splitlines():
                     self.assertEqual(vis_len(line), width, f"PragmataPro width mismatch at {width}: {line!r}")
 
@@ -256,6 +259,143 @@ class TestCliAndDisplay(unittest.TestCase):
         self.assertIn("\uf057", err_pp)
         for line in err_pp.splitlines():
             self.assertEqual(vis_len(line), 90)
+
+    def test_active_events_panel_wide_narrow_and_json(self) -> None:
+        snap = _sample_snapshot()
+        snap.inverter.insulation_resistance_ohms = 20_400_000.0
+        snap.inverter.power_limit_enabled = True
+        snap.inverter.power_limit_pct = 70.0
+        snap.events_available = True
+        snap.devices = [
+            DeviceStatus(device_type="inverter", status=1, status_message="STATE_RUNNING"),
+            DeviceStatus(device_type="powermeter", status=2, status_message="STATE_WARNING", device_id="SM_1"),
+            DeviceStatus(device_type="battery", status=1, status_message="STATE_3", device_id="BYD_1"),
+        ]
+        snap.events = [
+            ServiceEvent(
+                code="GEN24-1187",
+                event_id=1187,
+                prefix="GEN24",
+                label="NoBatteryVoltageMeasured",
+                severity=1,
+                source_id=5,
+                timestamp=datetime(2026, 12, 4, 14, 10, 0, tzinfo=timezone.utc),
+                uuid="err-1",
+                active=True,
+            ),
+            ServiceEvent(
+                code="GEN24-1245",
+                event_id=1245,
+                prefix="GEN24",
+                label="SmartMeterCommunicationError",
+                severity=2,
+                source_id=65537,
+                timestamp=datetime(2026, 12, 4, 11, 30, 0, tzinfo=timezone.utc),
+                uuid="warn-1",
+                active=True,
+            ),
+        ]
+        snap.event_history = [
+            ServiceEvent(
+                code="GEN24-1175",
+                event_id=1175,
+                prefix="GEN24",
+                label="PowerLow",
+                severity=2,
+                source_id=5,
+                timestamp=datetime(2026, 12, 4, 8, 0, 0, tzinfo=timezone.utc),
+                active_until=datetime(2026, 12, 4, 9, 15, 0, tzinfo=timezone.utc),
+                uuid="hist-1",
+                active=False,
+            ),
+            ServiceEvent(
+                code="GEN24-1119",
+                event_id=1119,
+                prefix="GEN24",
+                label="VacLow",
+                severity=1,
+                source_id=6,
+                timestamp=datetime(2026, 12, 3, 12, 11, 0, tzinfo=timezone.utc),
+                active_until=None,
+                uuid="hist-2",
+                active=False,
+            ),
+        ]
+
+        # JSON serialization handles active events, history timestamps & device status cleanly
+        as_dict = snap.to_dict()
+        serialized = json.loads(json.dumps(as_dict))
+        self.assertTrue(serialized["events_available"])
+        self.assertEqual(len(serialized["events"]), 2)
+        self.assertEqual(serialized["events"][0]["severity_text"], "Error")
+        self.assertTrue(serialized["events"][0]["active"])
+        self.assertEqual(serialized["events"][1]["timestamp"], "2026-12-04T11:30:00+00:00")
+        self.assertEqual(len(serialized["event_history"]), 2)
+        self.assertFalse(serialized["event_history"][0]["active"])
+        self.assertEqual(serialized["event_history"][0]["active_until"], "2026-12-04T09:15:00+00:00")
+        self.assertIsNone(serialized["event_history"][1]["active_until"])
+        self.assertEqual(len(serialized["devices"]), 3)
+        self.assertEqual(serialized["devices"][1]["status_text"], "Warning")
+
+        # Wide >=140-col layout places Events in the 3-column bottom row within 42 lines
+        for width in (80, 116, 140, 152, 182):
+            for pragmatapro in (False, True):
+                for color in (False, True):
+                    rendered = render_dashboard(
+                        snap,
+                        watch_interval=2.0,
+                        width=width,
+                        color=color,
+                        pragmatapro=pragmatapro,
+                    )
+                    self.assertIn("Events · 2 Active", rendered)
+                    self.assertIn("ACTIVE", rendered)
+                    self.assertIn("Recent history (2)", rendered)
+                    self.assertIn("GEN24-1187", rendered)
+                    self.assertIn("GEN24-1245", rendered)
+                    self.assertIn("GEN24-1175", rendered)
+                    self.assertIn("GEN24-1119", rendered)
+                    self.assertIn("Subsystems", rendered)
+                    self.assertIn("Iso 20.4 MΩ", rendered)
+                    self.assertIn("LIMIT 70%", rendered)
+                    if pragmatapro:
+                        self.assertIn("\uf0f3", rendered)  # fa-bell
+                    lines = rendered.splitlines()
+                    if width >= 140:
+                        self.assertLessEqual(len(lines), 42)
+                    for line in lines:
+                        self.assertEqual(vis_len(line), width, f"Events width mismatch at {width}: {line!r}")
+
+        # Compact mode surfaces active event summary
+        compact = render_compact(snap, width=100, color=False, pragmatapro=True)
+        self.assertIn("GEN24-1187", compact)
+        self.assertIn("(+1 more)", compact)
+        for line in compact.splitlines():
+            self.assertEqual(vis_len(line), 100)
+
+        # No active events, but recent history is still displayed
+        snap.events = []
+        hist_only = render_dashboard(snap, width=182, color=False, pragmatapro=True)
+        self.assertIn("No active events", hist_only)
+        self.assertIn("Recent history (2)", hist_only)
+        self.assertIn("GEN24-1175", hist_only)
+        self.assertNotIn("ACTIVE", hist_only)
+        self.assertLessEqual(len(hist_only.splitlines()), 42)
+        for line in hist_only.splitlines():
+            self.assertEqual(vis_len(line), 182)
+
+        # Compact mode stays clean when only historical events exist
+        compact_clear = render_compact(snap, width=100, color=False, pragmatapro=True)
+        self.assertNotIn("GEN24-1175", compact_clear)
+
+        # All-clear state when events endpoint succeeds with no active or historical events
+        snap.event_history = []
+        clear_out = render_dashboard(snap, width=182, color=False, pragmatapro=True)
+        self.assertIn("Events", clear_out)
+        self.assertIn("No active events", clear_out)
+        self.assertIn("\uf058", clear_out)  # fa-check-circle
+        for line in clear_out.splitlines():
+            self.assertEqual(vis_len(line), 182)
 
 
 if __name__ == "__main__":

@@ -57,6 +57,21 @@ BATTERY_CELL_STATUS_CODES: dict[int, str] = {
     4: "Fault",
 }
 
+# Fronius GEN24 /api/status/events severity mapping
+EVENT_SEVERITIES: dict[int, str] = {
+    1: "Error",
+    2: "Warning",
+    3: "Info",
+}
+
+# Fronius GEN24 /api/status/devices T_Device_Status enum
+DEVICE_STATUS_CODES: dict[int, str] = {
+    0: "Inactive",
+    1: "Running",
+    2: "Warning",
+    3: "Error",
+}
+
 # Common Fronius GEN24 Device Type (DT) IDs (best-effort label when Model isn't exposed)
 FRONIUS_DEVICE_TYPES: dict[int, str] = {
     1: "Fronius GEN24",
@@ -151,6 +166,12 @@ class InverterInfo:
     cabinet_temp_c: float | None = None
     heatsink_temp_c: float | None = None
     ambient_temp_c: float | None = None
+    insulation_resistance_ohms: float | None = None
+    pv_conn: int | None = None
+    storage_conn: int | None = None
+    grid_conn: int | None = None
+    power_limit_pct: float | None = None
+    power_limit_enabled: bool | None = None
     energy_day_wh: float | None = None
     energy_year_wh: float | None = None
     energy_total_wh: float | None = None
@@ -270,6 +291,45 @@ class MeterInfo:
 
 
 @dataclass
+class ServiceEvent:
+    """Single service message / condition from GEN24 `/api/status/activeEvents` or `/api/status/events`."""
+
+    code: str
+    event_id: int
+    prefix: str | None = None
+    label: str | None = None
+    severity: int | None = None
+    source_id: int | None = None
+    timestamp: datetime | None = None
+    uuid: str | None = None
+    active: bool = True
+    active_until: datetime | None = None
+    viewer: int | None = None
+
+    @property
+    def severity_text(self) -> str:
+        if self.severity is None:
+            return "Info"
+        return EVENT_SEVERITIES.get(self.severity, f"Sev {self.severity}")
+
+
+@dataclass
+class DeviceStatus:
+    """Subsystem health entry from GEN24 /api/status/devices."""
+
+    device_type: str  # "inverter", "powermeter", "battery"
+    status: int | None = None  # 0=Inactive, 1=Running, 2=Warning, 3=Error
+    status_message: str | None = None
+    device_id: str | None = None
+
+    @property
+    def status_text(self) -> str:
+        if self.status is None:
+            return self.status_message or "Unknown"
+        return DEVICE_STATUS_CODES.get(self.status, f"Status {self.status}")
+
+
+@dataclass
 class SystemSnapshot:
     """Complete point-in-time snapshot of the PV + battery + meter installation."""
 
@@ -281,6 +341,10 @@ class SystemSnapshot:
     inverter: InverterInfo = field(default_factory=InverterInfo)
     battery: BatteryInfo | None = None
     meter: MeterInfo | None = None
+    events: list[ServiceEvent] = field(default_factory=list)
+    event_history: list[ServiceEvent] = field(default_factory=list)
+    events_available: bool = False
+    devices: list[DeviceStatus] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     timings_ms: dict[str, float] = field(default_factory=dict)
 
@@ -290,6 +354,13 @@ class SystemSnapshot:
         if not include_timings:
             data.pop("timings_ms", None)
         data["timestamp"] = self.timestamp.isoformat()
+        for src_events, dst_key in ((self.events, "events"), (self.event_history, "event_history")):
+            for ev, ev_dict in zip(src_events, data.get(dst_key, [])):
+                ev_dict["timestamp"] = ev.timestamp.isoformat() if ev.timestamp is not None else None
+                ev_dict["active_until"] = ev.active_until.isoformat() if ev.active_until is not None else None
+                ev_dict["severity_text"] = ev.severity_text
+        for dev, dev_dict in zip(self.devices, data.get("devices", [])):
+            dev_dict["status_text"] = dev.status_text
         data["power_flow"]["grid_import_w"] = round(self.power_flow.grid_import_w, 2)
         data["power_flow"]["grid_export_w"] = round(self.power_flow.grid_export_w, 2)
         data["power_flow"]["battery_charge_w"] = round(self.power_flow.battery_charge_w, 2)

@@ -14,6 +14,9 @@ from fronius_cli.solar_api import (
     SolarApiClient,
     SolarApiError,
     normalize_base_url,
+    parse_gen24_devices,
+    parse_gen24_event_lists,
+    parse_gen24_events,
     parse_solar_api_payloads,
 )
 
@@ -361,6 +364,62 @@ class TestSolarApi(unittest.TestCase):
                     body = payloads["meter"]
                 elif "GetInverterInfo" in self.path:
                     body = payloads["inverter_info"]
+                elif self.path == "/api/status/activeEvents":
+                    body = [
+                        {
+                            "activeUntil": None,
+                            "eventID": 1245,
+                            "label": "SmartMeterCommunicationError",
+                            "prefix": "GEN24",
+                            "severity": 2,
+                            "sourceID": 65537,
+                            "timestamp": 1796789871,
+                            "uuid": "uuid-active-1",
+                            "viewer": 1,
+                        },
+                        {
+                            "activeUntil": None,
+                            "eventID": 1186,
+                            "label": "GatewayNotReachable",
+                            "prefix": "GEN24",
+                            "severity": 2,
+                            "sourceID": 65554,
+                            "timestamp": 1796789872,
+                            "uuid": "uuid-internal-1",
+                            "viewer": 3,
+                        },
+                    ]
+                elif self.path == "/api/status/events":
+                    body = [
+                        {
+                            "activeUntil": None,
+                            "eventID": 1245,
+                            "label": "SmartMeterCommunicationError",
+                            "prefix": "GEN24",
+                            "severity": 2,
+                            "sourceID": 65537,
+                            "timestamp": 1796789871,
+                            "uuid": "uuid-active-1",
+                            "viewer": 1,
+                        },
+                        {
+                            "activeUntil": 1796785000,
+                            "eventID": 1175,
+                            "label": "PowerLow",
+                            "prefix": "GEN24",
+                            "severity": 2,
+                            "sourceID": 5,
+                            "timestamp": 1796782000,
+                            "uuid": "uuid-hist-1",
+                            "viewer": 1,
+                        },
+                    ]
+                elif self.path == "/api/status/devices":
+                    body = [
+                        {"status": 1, "statusMessage": "STATE_RUNNING", "type": "inverter"},
+                        {"id": "BYD_1", "status": 1, "statusMessage": "STATE_3", "type": "battery"},
+                        {"id": "SM_1", "status": 2, "statusMessage": "STATE_WARNING", "type": "powermeter"},
+                    ]
                 else:
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
@@ -384,25 +443,117 @@ class TestSolarApi(unittest.TestCase):
                     f"127.0.0.1:{port}", timeout=2.0, cache=DiskCache(cache_file), keep_alive=True
                 ) as client:
                     snap1 = client.fetch_snapshot(compact=False)
-                    self.assertEqual(len(seen_paths), 6)
+                    self.assertEqual(len(seen_paths), 9)
                     self.assertEqual(snap1.inverter.name, "Home & Roof PV")
+                    self.assertTrue(snap1.events_available)
+                    self.assertEqual(len(snap1.events), 1)
+                    self.assertEqual(snap1.events[0].code, "GEN24-1245")
+                    self.assertTrue(snap1.events[0].active)
+                    self.assertEqual([e.code for e in snap1.event_history], ["GEN24-1175"])
+                    self.assertFalse(snap1.event_history[0].active)
+                    self.assertEqual([d.device_type for d in snap1.devices], ["inverter", "powermeter", "battery"])
+                    self.assertEqual(snap1.devices[1].status_text, "Warning")
 
                     seen_paths.clear()
                     snap2 = client.fetch_snapshot(compact=False)
-                    self.assertEqual(len(seen_paths), 5)
+                    self.assertEqual(len(seen_paths), 8)
                     self.assertFalse(any("GetInverterInfo" in p for p in seen_paths))
                     self.assertIn("solar.inverter_info_cached", snap2.timings_ms)
+                    self.assertIn("solar.active_events", snap2.timings_ms)
+                    self.assertIn("solar.events", snap2.timings_ms)
+                    self.assertIn("solar.devices", snap2.timings_ms)
 
                     seen_paths.clear()
                     snap3 = client.fetch_snapshot(compact=True)
                     self.assertEqual(len(seen_paths), 2)
                     self.assertTrue(any("GetPowerFlowRealtimeData" in p for p in seen_paths))
                     self.assertTrue(any("GetStorageRealtimeData" in p for p in seen_paths))
+                    self.assertFalse(snap3.events_available)
+                    self.assertEqual(snap3.devices, [])
                     assert snap3.battery is not None
                     self.assertEqual(snap3.battery.temperature_c, 24.8)
+
+                    seen_paths.clear()
+                    snap4 = client.fetch_snapshot(compact=True, include_events=True)
+                    self.assertEqual(len(seen_paths), 5)
+                    self.assertTrue(snap4.events_available)
+                    self.assertEqual(len(snap4.events), 1)
+                    self.assertEqual(len(snap4.event_history), 1)
+                    self.assertEqual(len(snap4.devices), 3)
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_parse_gen24_devices_orders_and_maps_status(self) -> None:
+        devs = parse_gen24_devices(
+            [
+                {"type": "battery", "status": 1, "statusMessage": "STATE_3", "id": "BYD_1"},
+                {"type": "inverter", "status": 0, "statusMessage": "STATE_STANDBY"},
+                {"type": "powermeter", "status": 3, "statusMessage": "STATE_ERROR", "id": "SM_1"},
+            ]
+        )
+        self.assertEqual([d.device_type for d in devs], ["inverter", "powermeter", "battery"])
+        self.assertEqual([d.status_text for d in devs], ["Inactive", "Error", "Running"])
+
+    def test_parse_gen24_events_filters_sentinels_viewer3_and_resolved(self) -> None:
+        raw = [
+            # Sentinel 0xFFFFFFFF -> skip
+            {"eventID": 4294967295, "prefix": "BYD3", "label": "", "severity": 3, "viewer": 3, "activeUntil": None, "timestamp": 1796780000},
+            # Internal viewer >= 3 (Fronius support/debug) -> skip
+            {"eventID": 1186, "prefix": "GEN24", "label": "GatewayNotReachable", "severity": 2, "viewer": 3, "activeUntil": None, "timestamp": 1796780002, "uuid": "internal-1"},
+            # Internal viewer > 1 with empty label -> skip
+            {"eventID": 9999, "prefix": "GEN24", "label": "   ", "severity": 3, "viewer": 2, "activeUntil": None, "timestamp": 1796780001},
+            # Resolved event -> skip
+            {"eventID": 1245, "prefix": "GEN24", "label": "SmartMeterCommunicationError", "severity": 2, "viewer": 1, "activeUntil": 1796777873, "timestamp": 1796777871, "uuid": "resolved-1"},
+            # Active warning (older)
+            {"eventID": 1245, "prefix": "GEN24", "label": "SmartMeterCommunicationError", "severity": 2, "sourceID": 65537, "viewer": 1, "activeUntil": None, "timestamp": 1796789871, "uuid": "warn-1"},
+            # Duplicate UUID -> skip
+            {"eventID": 1245, "prefix": "GEN24", "label": "SmartMeterCommunicationError", "severity": 2, "sourceID": 65537, "viewer": 1, "activeUntil": None, "timestamp": 1796789871, "uuid": "warn-1"},
+            # Active info (viewer=2 with label -> keep)
+            {"eventID": 1197, "prefix": "GEN24", "label": "IsolationMeasurementTriggered", "severity": 3, "sourceID": 3, "viewer": 2, "activeUntil": 0, "timestamp": 1796790000, "uuid": "info-1"},
+            # Active error -> sorts first
+            {"eventID": 1187, "prefix": "GEN24", "label": "NoBatteryVoltageMeasured", "severity": 1, "sourceID": 5, "viewer": 1, "activeUntil": None, "timestamp": 1796789000, "uuid": "err-1"},
+        ]
+        events = parse_gen24_events(raw)
+        self.assertEqual([e.code for e in events], ["GEN24-1187", "GEN24-1245", "GEN24-1197"])
+        self.assertEqual([e.severity_text for e in events], ["Error", "Warning", "Info"])
+        self.assertEqual(events[1].label, "SmartMeterCommunicationError")
+        self.assertIsNotNone(events[1].timestamp)
+
+    def test_parse_gen24_event_lists_active_overrides_orphans_and_keeps_history(self) -> None:
+        # Reproduces real GEN24 behavior after power cycles/reboots: /api/status/events
+        # retains orphaned activeUntil==None rows, while /api/status/activeEvents
+        # reports only truly active conditions (plus viewer=3 internal entries).
+        raw_events = [
+            {"eventID": 1119, "prefix": "GEN24", "label": "VacLow", "severity": 1, "sourceID": 6, "viewer": 1, "activeUntil": None, "timestamp": 1797251634, "uuid": "orphan-1"},
+            {"eventID": 1240, "prefix": "GEN24", "label": "NoBatteryDetected", "severity": 2, "sourceID": 65536, "viewer": 1, "activeUntil": None, "timestamp": 1797251635, "uuid": "orphan-2"},
+            {"eventID": 1379, "prefix": "GEN24", "label": "AllInetIfaceDown", "severity": 2, "sourceID": 65554, "viewer": 3, "activeUntil": None, "timestamp": 1797252550, "uuid": "internal-v3"},
+            {"eventID": 1175, "prefix": "GEN24", "label": "PowerLow", "severity": 2, "sourceID": 5, "viewer": 1, "activeUntil": 1797359351, "timestamp": 1797346890, "uuid": "resolved-1"},
+            {"eventID": 1187, "prefix": "GEN24", "label": "NoBatteryVoltageMeasured", "severity": 1, "sourceID": 5, "viewer": 1, "activeUntil": None, "timestamp": 1797360000, "uuid": "real-active"},
+        ]
+        raw_active = [
+            {"eventID": 1186, "prefix": "GEN24", "label": "GatewayNotReachable", "severity": 2, "sourceID": 65554, "viewer": 3, "activeUntil": None, "timestamp": 1797334386, "uuid": "active-v3"},
+            {"eventID": 1187, "prefix": "GEN24", "label": "NoBatteryVoltageMeasured", "severity": 1, "sourceID": 5, "viewer": 1, "activeUntil": None, "timestamp": 1797360000, "uuid": "real-active"},
+        ]
+
+        active, history = parse_gen24_event_lists(raw_events, raw_active)
+        self.assertEqual([e.code for e in active], ["GEN24-1187"])
+        self.assertTrue(all(e.active for e in active))
+        # History is newest-first, excludes active UUID and viewer>=3, and demotes orphans to inactive
+        self.assertEqual([e.code for e in history], ["GEN24-1175", "GEN24-1240", "GEN24-1119"])
+        self.assertTrue(all(not e.active for e in history))
+        self.assertIsNotNone(history[0].active_until)
+        self.assertIsNone(history[1].active_until)
+
+        # When /api/status/activeEvents only has viewer=3 internal entries, no user events are active
+        active_none, history_all = parse_gen24_event_lists(raw_events, [raw_active[0]])
+        self.assertEqual(active_none, [])
+        self.assertEqual([e.code for e in history_all], ["GEN24-1187", "GEN24-1175", "GEN24-1240", "GEN24-1119"])
+
+        # Fallback when /api/status/activeEvents is unavailable (None)
+        fb_active, fb_history = parse_gen24_event_lists(raw_events, None)
+        self.assertEqual([e.code for e in fb_active], ["GEN24-1187", "GEN24-1119", "GEN24-1240"])
+        self.assertEqual([e.code for e in fb_history], ["GEN24-1175"])
 
 
 if __name__ == "__main__":

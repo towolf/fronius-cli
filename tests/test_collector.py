@@ -8,7 +8,7 @@ from unittest.mock import patch
 from fronius_cli.collector import CollectionError, collect_snapshot, merge_snapshots
 from fronius_cli.config import CliConfig
 from fronius_cli.modbus_client import ModbusError, SunSpecModbusClient
-from fronius_cli.models import BatteryInfo, InverterInfo, MpptString, PowerFlow, SystemSnapshot
+from fronius_cli.models import BatteryInfo, InverterInfo, MpptString, PowerFlow, ServiceEvent, SystemSnapshot
 from fronius_cli.solar_api import SolarApiClient, SolarApiError
 
 
@@ -96,14 +96,17 @@ class TestCollector(unittest.TestCase):
         self.assertTrue(any("fell back to Modbus" in w for w in snap.warnings))
 
     def test_both_uses_fast_solar_and_merges_modbus(self) -> None:
-        solar_calls: list[bool] = []
+        solar_calls: list[tuple[bool, bool | None]] = []
 
-        def fake_solar(self_client, *, compact=False):
-            solar_calls.append(compact)
+        def fake_solar(self_client, *, compact=False, include_events=None):
+            solar_calls.append((compact, include_events))
             snap = _solar_snap()
             snap.inverter.strings = []
             snap.inverter.status_code = None
             snap.inverter.status_text = None
+            snap.events_available = True
+            snap.events = [ServiceEvent(code="GEN24-1245", event_id=1245, label="SmartMeterCommunicationError", severity=2, active=True)]
+            snap.event_history = [ServiceEvent(code="GEN24-1175", event_id=1175, label="PowerLow", severity=2, active=False)]
             return snap
 
         with (
@@ -112,20 +115,24 @@ class TestCollector(unittest.TestCase):
         ):
             snap = collect_snapshot(CliConfig(host="192.168.1.50", source="both"), use_cache=False)
 
-        self.assertEqual(solar_calls, [True])
+        self.assertEqual(solar_calls, [(True, True)])
         self.assertEqual(snap.sources, ["solar_api", "modbus"])
         self.assertEqual(snap.inverter.status_text, "Running")
         self.assertEqual(snap.inverter.ac_voltage_v, 231.0)
         self.assertEqual(len(snap.inverter.strings), 1)
+        self.assertTrue(snap.events_available)
+        self.assertEqual(len(snap.events), 1)
+        self.assertEqual(snap.events[0].code, "GEN24-1245")
+        self.assertEqual([e.code for e in snap.event_history], ["GEN24-1175"])
         assert snap.battery is not None
         self.assertEqual(snap.battery.temperature_c, 25.5)
         self.assertEqual(snap.battery.min_reserve_pct, 5.0)
 
     def test_both_backfills_full_solar_when_modbus_fails(self) -> None:
-        solar_calls: list[bool] = []
+        solar_calls: list[tuple[bool, bool | None]] = []
 
-        def fake_solar(self_client, *, compact=False):
-            solar_calls.append(compact)
+        def fake_solar(self_client, *, compact=False, include_events=None):
+            solar_calls.append((compact, include_events))
             return _solar_snap()
 
         with (
@@ -134,7 +141,7 @@ class TestCollector(unittest.TestCase):
         ):
             snap = collect_snapshot(CliConfig(host="192.168.1.50", source="both"), use_cache=False)
 
-        self.assertEqual(solar_calls, [True, False])
+        self.assertEqual(solar_calls, [(True, True), (False, None)])
         self.assertEqual(snap.sources, ["solar_api"])
         self.assertTrue(any("Modbus enrichment unavailable" in w for w in snap.warnings))
 

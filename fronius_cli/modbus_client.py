@@ -40,8 +40,9 @@ SUNSPEC_BASE_ADDR = 40000  # 0-based wire address for holding register 40001
 SUNSPEC_MAGIC = (0x5375, 0x6E53)  # "SunS"
 SUNSPEC_END_MODEL = 0xFFFF
 MAX_REGS_PER_READ = 120
+CACHE_SCHEMA_VERSION = 2
 
-INTERESTING_MODELS = frozenset({1, 101, 102, 103, 111, 112, 113, 124, 160, 201, 203, 211, 213})
+INTERESTING_MODELS = frozenset({1, 101, 102, 103, 111, 112, 113, 122, 123, 124, 160, 201, 203, 211, 213})
 
 # Max data registers (excluding 2-reg header) needed for each model we decode.
 # Keeps every model read inside a single Modbus TCP FC03 packet.
@@ -52,6 +53,8 @@ MODEL_READ_LIMITS: dict[int, int] = {
     111: 48,
     112: 48,
     113: 48,
+    122: 44,
+    123: 24,
     124: 24,
     201: 53,
     203: 53,
@@ -121,6 +124,18 @@ def _u32(regs: list[int], idx: int) -> int | None:
         return None
     v = (regs[idx] << 16) | regs[idx + 1]
     return None if v == 0xFFFFFFFF else v
+
+
+def _u64(regs: list[int], idx: int) -> int | None:
+    if idx + 3 >= len(regs):
+        return None
+    v = (
+        (regs[idx] << 48)
+        | (regs[idx + 1] << 32)
+        | (regs[idx + 2] << 16)
+        | regs[idx + 3]
+    )
+    return None if v == 0xFFFFFFFFFFFFFFFF else v
 
 
 def _f32(regs: list[int], idx: int) -> float | None:
@@ -311,6 +326,7 @@ class SunSpecModbusClient:
                 break
 
         cache_record: dict[str, Any] = {
+            "schema": CACHE_SCHEMA_VERSION,
             "present": True,
             "common": common_meta,
             "models": layout,
@@ -321,6 +337,8 @@ class SunSpecModbusClient:
         self, sock: socket.socket, unit_id: int, cached: dict[str, Any]
     ) -> tuple[dict[int, list[int]], dict[str, str | None]]:
         """Read only dynamic models at cached offsets, validating every (model_id, length) header."""
+        if cached.get("schema") != CACHE_SCHEMA_VERSION:
+            raise _CacheStaleError("cache schema upgraded")
         layout = cached.get("models")
         if not isinstance(layout, dict) or not layout:
             raise _CacheStaleError("empty layout")
@@ -594,6 +612,29 @@ def _decode_mppt_model(
     return strings, batt_dc
 
 
+def _decode_extended_status_model(regs: list[int], inv: InverterInfo) -> None:
+    """Decode SunSpec Model 122 (Extended Measurements & Status)."""
+    inv.pv_conn = _u16(regs, 0)
+    inv.storage_conn = _u16(regs, 1)
+    inv.grid_conn = _u16(regs, 2)
+
+    # Prefer exact 64-bit ActWh over Model 113 float32 WH when populated
+    act_wh = _u64(regs, 3)
+    if act_wh is not None and act_wh > 0:
+        inv.energy_total_wh = float(act_wh)
+
+    ris_sf = _i16(regs, 43)
+    inv.insulation_resistance_ohms = _scale(_u16(regs, 42), ris_sf)
+
+
+def _decode_controls_model(regs: list[int], inv: InverterInfo) -> None:
+    """Decode SunSpec Model 123 (Immediate Controls)."""
+    lim_sf = _i16(regs, 21)
+    inv.power_limit_pct = _scale(_u16(regs, 3), lim_sf)
+    lim_ena = _u16(regs, 7)
+    inv.power_limit_enabled = (lim_ena == 1) if lim_ena is not None else None
+
+
 def _decode_storage_model(regs: list[int]) -> BatteryInfo:
     """Decode SunSpec Model 124 (Basic Storage Control)."""
     wchamax_sf = _i16(regs, 16)
@@ -717,6 +758,14 @@ def parse_sunspec_models(
             if int_id in inv_models:
                 _decode_inverter_int(inv_models[int_id], inv)
                 break
+
+    # Extended status (Model 122: 64-bit ActWh, insulation resistance Ris, connection bitfields)
+    if 122 in inv_models:
+        _decode_extended_status_model(inv_models[122], inv)
+
+    # Immediate controls (Model 123: active power curtailment WMaxLimPct / WMaxLim_Ena)
+    if 123 in inv_models:
+        _decode_controls_model(inv_models[123], inv)
 
     # Multiple MPPT extension (Model 160)
     batt_dc: dict[str, float | None] = {}

@@ -25,6 +25,12 @@ _INVERTER_FILL_FIELDS = (
     "energy_total_wh",
     "cabinet_temp_c",
     "heatsink_temp_c",
+    "insulation_resistance_ohms",
+    "pv_conn",
+    "storage_conn",
+    "grid_conn",
+    "power_limit_pct",
+    "power_limit_enabled",
 )
 
 _BATTERY_FILL_FIELDS = (
@@ -117,6 +123,13 @@ def merge_snapshots(primary: SystemSnapshot, modbus: SystemSnapshot) -> SystemSn
     elif primary.meter is not None and modbus.meter is not None:
         _fill_missing(primary.meter, modbus.meter, _METER_FILL_FIELDS)
 
+    if not primary.events_available and modbus.events_available:
+        primary.events_available = True
+        primary.events = list(modbus.events)
+        primary.event_history = list(modbus.event_history)
+    if not primary.devices and modbus.devices:
+        primary.devices = list(modbus.devices)
+
     for w in modbus.warnings:
         if w not in primary.warnings:
             primary.warnings.append(w)
@@ -194,7 +207,11 @@ class Collector:
 
             # Skip slow redundant Solar API CGI calls; Modbus supplies inverter/MPPT/3P/meter
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f_solar = pool.submit(self.solar_client.fetch_snapshot, compact=True)
+                f_solar = pool.submit(
+                    self.solar_client.fetch_snapshot,
+                    compact=True,
+                    include_events=not self.compact,
+                )
                 f_modbus = pool.submit(self.modbus_client.fetch_snapshot)
                 try:
                     solar_snap = f_solar.result()

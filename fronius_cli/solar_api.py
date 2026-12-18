@@ -20,15 +20,18 @@ from fronius_cli.models import (
     FRONIUS_DEVICE_TYPES,
     INVERTER_STATUS_CODES,
     BatteryInfo,
+    DeviceStatus,
     InverterInfo,
     MeterInfo,
     MpptString,
     PhaseMetrics,
     PowerFlow,
+    ServiceEvent,
     SystemSnapshot,
 )
 
-MAX_KEEPALIVE_CONNS = 2
+MAX_KEEPALIVE_CONNS = 3
+GEN24_SENTINEL_EVENT_ID = 0xFFFFFFFF  # internal firmware marker (e.g. BYD3 viewer=3)
 
 
 class SolarApiError(Exception):
@@ -236,7 +239,7 @@ class SolarApiClient:
         self._release_connection(conn, reusable)
         return status, reason, body
 
-    def _get_json(self, path: str) -> tuple[dict[str, Any], float]:
+    def _get_json_value(self, path: str) -> tuple[Any, float]:
         t0 = time.perf_counter()
         try:
             status, reason, raw = self._http_get_bytes(path)
@@ -256,6 +259,10 @@ class SolarApiClient:
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise SolarApiError(f"Invalid response from {path}: {exc}") from exc
 
+        return payload, elapsed_ms
+
+    def _get_json(self, path: str) -> tuple[dict[str, Any], float]:
+        payload, elapsed_ms = self._get_json_value(path)
         if not isinstance(payload, dict):
             raise SolarApiError(f"Unexpected JSON root from {path}")
 
@@ -268,18 +275,30 @@ class SolarApiClient:
 
         return payload, elapsed_ms
 
+    def _get_json_list(self, path: str) -> tuple[list[Any], float]:
+        payload, elapsed_ms = self._get_json_value(path)
+        if not isinstance(payload, list):
+            raise SolarApiError(f"Unexpected JSON root from {path}")
+        return payload, elapsed_ms
+
     def _info_cache_key(self) -> str:
         return f"solar_info:{self.base_url}:d{self.device_id}"
 
-    def fetch_snapshot(self, *, compact: bool = False) -> SystemSnapshot:
+    def fetch_snapshot(
+        self, *, compact: bool = False, include_events: bool | None = None
+    ) -> SystemSnapshot:
         """Query Solar API v1 endpoints over keep-alive connections and return a snapshot.
 
         When `compact=True`, only fetches PowerFlow + Storage (plus cached InverterInfo)
         to minimize round-trips on the GEN24's embedded web server.
+        When `include_events` is True (defaults to `not compact`), also fetches GEN24's
+        `/api/status/activeEvents`, `/api/status/events`, and `/api/status/devices`
+        endpoints and degrades quietly if unsupported.
         """
         t_start = time.perf_counter()
         dev = self.device_id
         timings: dict[str, float] = {}
+        want_events = (not compact) if include_events is None else include_events
 
         cached_info = self.cache.get(self._info_cache_key(), ttl=DEFAULT_INFO_TTL_SECONDS)
 
@@ -311,12 +330,31 @@ class SolarApiClient:
             "meter": None,
             "inverter_info": cached_info,
         }
+        events_payload: list[Any] | None = None
+        active_events_payload: list[Any] | None = None
+        devices_payload: list[Any] | None = None
         errors: dict[str, str] = {}
 
         try:
-            workers = min(self._max_conns, len(endpoints))
+            total_tasks = len(endpoints) + (3 if want_events else 0)
+            workers = min(self._max_conns, total_tasks)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {key: pool.submit(self._get_json, path) for key, path in endpoints.items()}
+                active_events_fut = (
+                    pool.submit(self._get_json_list, "/api/status/activeEvents")
+                    if want_events
+                    else None
+                )
+                events_fut = (
+                    pool.submit(self._get_json_list, "/api/status/events")
+                    if want_events
+                    else None
+                )
+                devices_fut = (
+                    pool.submit(self._get_json_list, "/api/status/devices")
+                    if want_events
+                    else None
+                )
                 for key, fut in futures.items():
                     try:
                         payload, ms = fut.result()
@@ -325,6 +363,24 @@ class SolarApiClient:
                     except SolarApiError as exc:
                         results[key] = None
                         errors[key] = str(exc)
+                if active_events_fut is not None:
+                    try:
+                        active_events_payload, ms = active_events_fut.result()
+                        timings["solar.active_events"] = round(ms, 1)
+                    except SolarApiError:
+                        active_events_payload = None
+                if events_fut is not None:
+                    try:
+                        events_payload, ms = events_fut.result()
+                        timings["solar.events"] = round(ms, 1)
+                    except SolarApiError:
+                        events_payload = None
+                if devices_fut is not None:
+                    try:
+                        devices_payload, ms = devices_fut.result()
+                        timings["solar.devices"] = round(ms, 1)
+                    except SolarApiError:
+                        devices_payload = None
         finally:
             if not self.keep_alive:
                 self.close()
@@ -352,11 +408,155 @@ class SolarApiClient:
             storage_payload=results["storage"],
             meter_payload=results["meter"],
             inverter_info_payload=results["inverter_info"],
+            events_payload=events_payload,
+            active_events_payload=active_events_payload,
+            devices_payload=devices_payload,
             inverter_info_from_cache=(cached_info is not None),
             warnings=warnings,
         )
         snap.timings_ms = timings
         return snap
+
+
+def _parse_gen24_event_entries(
+    raw_events: list[Any], *, force_active: bool | None = None
+) -> list[tuple[int, int, ServiceEvent]]:
+    """Filter and parse GEN24 event objects into `(sev_rank, ts_epoch, ServiceEvent)` tuples."""
+    parsed: list[tuple[int, int, ServiceEvent]] = []
+    seen_uuids: set[str] = set()
+
+    for item in raw_events:
+        if not isinstance(item, dict):
+            continue
+        event_id = _as_int(item.get("eventID"))
+        if event_id is None or event_id == GEN24_SENTINEL_EVENT_ID:
+            continue
+
+        # Skip internal-only Fronius support/debug events (viewer >= 3, e.g.
+        # GatewayNotReachable, AllInetIfaceDown, ConfigChanged) hidden from
+        # Customer (viewer=1) and Technician (viewer=2) UI views.
+        viewer = _as_int(item.get("viewer"))
+        if viewer is not None and viewer > 2:
+            continue
+
+        label = str(item.get("label") or "").strip()
+        if viewer is not None and viewer > 1 and not label:
+            continue
+
+        uuid = str(item.get("uuid") or "").strip() or None
+        if uuid is not None:
+            if uuid in seen_uuids:
+                continue
+            seen_uuids.add(uuid)
+
+        au_raw = _as_int(item.get("activeUntil"))
+        active_until = (
+            datetime.fromtimestamp(au_raw, tz=timezone.utc).astimezone()
+            if au_raw is not None and au_raw > 0
+            else None
+        )
+        is_active = force_active if force_active is not None else (au_raw is None or au_raw <= 0)
+
+        prefix = str(item.get("prefix") or "").strip() or None
+        code = f"{prefix}-{event_id}" if prefix else str(event_id)
+        severity = _as_int(item.get("severity"))
+        source_id = _as_int(item.get("sourceID"))
+        ts_raw = _as_int(item.get("timestamp"))
+        ts = (
+            datetime.fromtimestamp(ts_raw, tz=timezone.utc).astimezone()
+            if ts_raw is not None and ts_raw > 0
+            else None
+        )
+        ev = ServiceEvent(
+            code=code,
+            event_id=event_id,
+            prefix=prefix,
+            label=label or None,
+            severity=severity,
+            source_id=source_id,
+            timestamp=ts,
+            uuid=uuid,
+            active=is_active,
+            active_until=active_until,
+            viewer=viewer,
+        )
+        sev_rank = severity if severity is not None else 99
+        parsed.append((sev_rank, ts_raw or 0, ev))
+
+    return parsed
+
+
+def parse_gen24_events(raw_events: list[Any]) -> list[ServiceEvent]:
+    """Parse active service events from a single GEN24 events list."""
+    active = [entry for entry in _parse_gen24_event_entries(raw_events) if entry[2].active]
+    active.sort(key=lambda entry: (entry[0], -entry[1], entry[2].code))
+    return [entry[2] for entry in active]
+
+
+def parse_gen24_event_lists(
+    events_payload: list[Any] | None,
+    active_events_payload: list[Any] | None = None,
+) -> tuple[list[ServiceEvent], list[ServiceEvent]]:
+    """Split GEN24 events into `(active_events, history_events)`.
+
+    When `/api/status/activeEvents` is available, it is authoritative for active
+    state (avoiding orphaned `activeUntil == null` history entries after power
+    cycles/reboots). Otherwise, active state is inferred from `/api/status/events`.
+    """
+    if active_events_payload is not None:
+        active_entries = _parse_gen24_event_entries(active_events_payload, force_active=True)
+        active_entries.sort(key=lambda entry: (entry[0], -entry[1], entry[2].code))
+        active_events = [entry[2] for entry in active_entries]
+
+        active_uuids = {ev.uuid for ev in active_events if ev.uuid}
+        active_fallback = {(entry[2].code, entry[2].source_id, entry[1]) for entry in active_entries}
+
+        history_entries: list[tuple[int, int, ServiceEvent]] = []
+        if events_payload is not None:
+            for entry in _parse_gen24_event_entries(events_payload, force_active=False):
+                ev = entry[2]
+                if ev.uuid and ev.uuid in active_uuids:
+                    continue
+                if not ev.uuid and (ev.code, ev.source_id, entry[1]) in active_fallback:
+                    continue
+                history_entries.append(entry)
+        history_entries.sort(key=lambda entry: (-entry[1], entry[0], entry[2].code))
+        return active_events, [entry[2] for entry in history_entries]
+
+    if events_payload is not None:
+        all_entries = _parse_gen24_event_entries(events_payload, force_active=None)
+        active_entries = [entry for entry in all_entries if entry[2].active]
+        history_entries = [entry for entry in all_entries if not entry[2].active]
+        active_entries.sort(key=lambda entry: (entry[0], -entry[1], entry[2].code))
+        history_entries.sort(key=lambda entry: (-entry[1], entry[0], entry[2].code))
+        return [entry[2] for entry in active_entries], [entry[2] for entry in history_entries]
+
+    return [], []
+
+
+def parse_gen24_devices(raw_devices: list[Any]) -> list[DeviceStatus]:
+    """Parse subsystem statuses from GEN24 `/api/status/devices`."""
+    order = {"inverter": 0, "powermeter": 1, "battery": 2}
+    devices: list[DeviceStatus] = []
+    for item in raw_devices:
+        if not isinstance(item, dict):
+            continue
+        dev_type = str(item.get("type") or "").strip().lower()
+        if not dev_type:
+            continue
+        status = _as_int(item.get("status"))
+        msg = str(item.get("statusMessage") or "").strip() or None
+        dev_id = str(item.get("id") or "").strip() or None
+        devices.append(
+            DeviceStatus(
+                device_type=dev_type,
+                status=status,
+                status_message=msg,
+                device_id=dev_id,
+            )
+        )
+    devices.sort(key=lambda d: (order.get(d.device_type, 99), d.device_type, d.device_id or ""))
+    return devices
 
 
 def parse_solar_api_payloads(
@@ -369,6 +569,9 @@ def parse_solar_api_payloads(
     storage_payload: dict[str, Any] | None = None,
     meter_payload: dict[str, Any] | None = None,
     inverter_info_payload: dict[str, Any] | None = None,
+    events_payload: list[Any] | None = None,
+    active_events_payload: list[Any] | None = None,
+    devices_payload: list[Any] | None = None,
     inverter_info_from_cache: bool = False,
     warnings: list[str] | None = None,
 ) -> SystemSnapshot:
@@ -662,5 +865,17 @@ def parse_solar_api_payloads(
                 snapshot.meter = meter
                 if pf.grid_w is None and meter.location == "grid":
                     pf.grid_w = meter.power_real_w
+
+    # 7. GEN24 /api/status/activeEvents + /api/status/events
+    if isinstance(events_payload, list) or isinstance(active_events_payload, list):
+        snapshot.events_available = True
+        snapshot.events, snapshot.event_history = parse_gen24_event_lists(
+            events_payload if isinstance(events_payload, list) else None,
+            active_events_payload if isinstance(active_events_payload, list) else None,
+        )
+
+    # 8. GEN24 /api/status/devices (subsystem health)
+    if isinstance(devices_payload, list):
+        snapshot.devices = parse_gen24_devices(devices_payload)
 
     return snapshot

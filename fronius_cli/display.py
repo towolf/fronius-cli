@@ -16,10 +16,18 @@ import shutil
 import sys
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from fronius_cli.config import CliConfig
-from fronius_cli.models import BatteryInfo, InverterInfo, MeterInfo, SystemSnapshot
+from fronius_cli.models import (
+    BatteryInfo,
+    DeviceStatus,
+    InverterInfo,
+    MeterInfo,
+    ServiceEvent,
+    SystemSnapshot,
+)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -102,6 +110,9 @@ class _Glyphs:
     totals: str
     temp: str
     timing: str
+    event: str
+    ok: str
+    info: str
     warn: str
     err: str
     arrow: str
@@ -119,6 +130,9 @@ _PLAIN_GLYPHS = _Glyphs(
     totals="\u2211",     # ∑ SUMMATION
     temp="",             # clean numeric °C without clutter
     timing="\u25f7",     # ◷ CLOCK QUADRANT
+    event="\u25c8",      # ◈ WHITE DIAMOND CONTAINING BLACK SMALL DIAMOND
+    ok="\u2713",         # ✓ CHECK MARK
+    info="\u25cb",       # ○ WHITE CIRCLE
     warn="\u25b3",       # △ WARNING TRIANGLE
     err="\u00d7",        # × CROSS
     arrow="\u279c",      # ➜ HEAVY ROUND-TIPPED RIGHTWARDS ARROW
@@ -136,6 +150,9 @@ _PRAGMATAPRO_GLYPHS = _Glyphs(
     totals="\uf080",     # Font Awesome bar-chart
     temp="\ue350 ",      # Weather Icons thermometer
     timing="\uf017",     # Font Awesome clock
+    event="\uf0f3",      # Font Awesome bell
+    ok="\uf058",         # Font Awesome check-circle
+    info="\uf05a",       # Font Awesome info-circle
     warn="\uf071",       # Font Awesome warning
     err="\uf057",        # Font Awesome times-circle
     arrow="\uf178",      # Font Awesome long-arrow-right
@@ -321,6 +338,15 @@ def _split_widths(total: int, count: int, gap: int = 1) -> list[int]:
     return [base + (1 if i < rem else 0) for i in range(count)]
 
 
+def _bottom_row_widths(total: int, gap: int = 1) -> list[int]:
+    """Allocate 3-column bottom-row widths: compact Meter & Totals, generous Events."""
+    avail = total - gap * 2
+    meter_w = min(44, max(40, int(avail * 0.25)))
+    totals_w = min(36, max(34, int(avail * 0.19)))
+    events_w = max(56, avail - meter_w - totals_w)
+    return [meter_w, totals_w, events_w]
+
+
 def _kv_lines(rows: list[tuple[str, str]], width: int, st: _Stylist) -> list[str]:
     out: list[str] = []
     for k, v in rows:
@@ -343,7 +369,7 @@ def _table_lines(
 
     min_gap = 2
     total_min = sum(col_w) + min_gap * (ncols - 1)
-    if total_min < width and ncols > 1:
+    if total_min <= width and ncols > 1:
         extra = width - total_min
         per_gap, rem = divmod(extra, ncols - 1)
         gaps = [min_gap + per_gap + (1 if i < rem else 0) for i in range(ncols - 1)]
@@ -403,6 +429,16 @@ def fmt_num(val: float | None, unit: str = "", precision: int = 1) -> str:
     return f"{val:.{precision}f} {unit}" if unit else f"{val:.{precision}f}"
 
 
+def fmt_resistance(ohms: float | None) -> str:
+    if ohms is None:
+        return "—"
+    if ohms >= 1_000_000.0:
+        return f"{ohms / 1_000_000.0:.1f} MΩ"
+    if ohms >= 1_000.0:
+        return f"{ohms / 1_000.0:.0f} kΩ"
+    return f"{ohms:.0f} Ω"
+
+
 def fmt_duration(seconds: int) -> str:
     if seconds < 60:
         return "<1m"
@@ -456,11 +492,18 @@ def _progress_bar(
     return st("█" * full_cells + part, *fill_styles) + st("░" * empty_cells, "gray")
 
 
-def _pill(label: str, fg_color: str, bg_color: str, st: _Stylist, g: _Glyphs) -> str:
+def _pill(
+    label: str,
+    fg_color: str,
+    bg_color: str,
+    st: _Stylist,
+    g: _Glyphs,
+    text_color: str = "black",
+) -> str:
     """Render a Powerline rounded pill in PragmataPro mode, or plain dot badge otherwise."""
     if g.pragmatapro:
         if st.color:
-            return st(_PL_LEFT_SOLID, fg_color) + st(f" {label} ", "bold", "black", bg_color) + st(_PL_RIGHT_SOLID, fg_color)
+            return st(_PL_LEFT_SOLID, fg_color) + st(f" {label} ", "bold", text_color, bg_color) + st(_PL_RIGHT_SOLID, fg_color)
         return f"[{label}]"
     return st(f"● {label}", "bold", fg_color)
 
@@ -485,18 +528,29 @@ def _temp_styles(temp_c: float | None) -> tuple[str, ...]:
     return ("green",)
 
 
+def _iso_styles(ohms: float | None) -> tuple[str, ...]:
+    if ohms is None:
+        return ("dim",)
+    if ohms < 1_000_000.0:
+        return ("bold", "red")
+    if ohms < 2_000_000.0:
+        return ("yellow",)
+    return ("green",)
+
+
 def _status_badge(inv: InverterInfo, st: _Stylist, g: _Glyphs) -> str:
     status = inv.status_text or "Unknown"
     low = status.lower()
+    text_color = "black"
     if low in ("running", "mppt"):
-        fg, bg = "green", "on_green"
+        fg, bg, text_color = "green", "on_green", "bright_white"
     elif low in ("error", "fault"):
         fg, bg = "red", "on_red"
     elif low in ("standby", "starting", "startup", "throttled", "service", "bootloading"):
         fg, bg = "yellow", "on_yellow"
     else:
         fg, bg = "gray", "on_gray"
-    badge = _pill(status.upper(), fg, bg, st, g)
+    badge = _pill(status.upper(), fg, bg, st, g, text_color=text_color)
     if inv.error_code:
         badge += " " + st(f"(Err {inv.error_code})", "bold", "red")
     return badge
@@ -549,6 +603,9 @@ def _header_panel(
     left += "  " + _status_badge(inv, st, g)
     if snapshot.power_flow.backup_mode:
         left += "  " + _pill("BACKUP", "yellow", "on_yellow", st, g)
+    if inv.power_limit_enabled:
+        lim_lbl = f"LIMIT {inv.power_limit_pct:.0f}%" if inv.power_limit_pct is not None else "LIMIT"
+        left += "  " + _pill(lim_lbl, "yellow", "on_yellow", st, g)
 
     right = (
         _source_label(snapshot, st, g)
@@ -828,7 +885,10 @@ def _inverter_panel(inv: InverterInfo, width: int, st: _Stylist, g: _Glyphs) -> 
     ac_s = fmt_power(inv.ac_power_w)
     if inv.ac_power_w is not None and inv.rated_power_w and inv.rated_power_w > 0:
         ac_s += f"  ({(inv.ac_power_w / inv.rated_power_w) * 100:.0f}% of {inv.rated_power_w / 1000:.1f} kW)"
-    ac_rows.append(("AC Output", st(ac_s, "bold", "white")))
+    ac_val = st(ac_s, "bold", "white")
+    if inv.power_limit_enabled and inv.power_limit_pct is not None:
+        ac_val += st(f"  ·  Lim {inv.power_limit_pct:.0f}%", "bold", "yellow")
+    ac_rows.append(("AC Output", ac_val))
 
     sync = [x for x in (
         f"{inv.frequency_hz:.2f} Hz" if inv.frequency_hz is not None else None,
@@ -843,8 +903,17 @@ def _inverter_panel(inv: InverterInfo, width: int, st: _Stylist, g: _Glyphs) -> 
         f"Sink {inv.heatsink_temp_c:.1f}°C" if inv.heatsink_temp_c is not None else None,
         f"Amb {inv.ambient_temp_c:.1f}°C" if inv.ambient_temp_c is not None else None,
     ) if x]
-    if temps:
+    iso_part = (
+        st(f"Iso {fmt_resistance(inv.insulation_resistance_ohms)}", *_iso_styles(inv.insulation_resistance_ohms))
+        if inv.insulation_resistance_ohms is not None
+        else None
+    )
+    if temps and iso_part:
+        ac_rows.append(("Temp / Iso", f"{g.temp}{'  ·  '.join(temps)}" + st("  ·  ", "dim") + iso_part))
+    elif temps:
         ac_rows.append(("Temperatures", f"{g.temp}{'  ·  '.join(temps)}"))
+    elif iso_part:
+        ac_rows.append(("Isolation", iso_part))
 
     meta = [x for x in (f"FW {inv.firmware}" if inv.firmware else None, f"SN {inv.serial}" if inv.serial else None) if x]
     if meta:
@@ -881,13 +950,19 @@ def _meter_panel(meter: MeterInfo | None, width: int, st: _Stylist, g: _Glyphs) 
         else:
             rows.append(("Net Power", st(fmt_power(meter.power_real_w), "dim")))
 
+    loc_str = (
+        (f"pos: {meter.location}" if inner_w >= 40 else meter.location)
+        if meter.location
+        else None
+    )
     meta = [x for x in (
         f"{meter.frequency_hz:.2f} Hz" if meter.frequency_hz is not None else None,
         f"PF {meter.power_factor:.2f}" if meter.power_factor is not None else None,
-        f"pos: {meter.location}" if meter.location else None,
+        loc_str,
     ) if x]
     if meta:
-        rows.append(("Metrics", "  ·  ".join(meta)))
+        sep = "  ·  " if inner_w >= 44 else " · "
+        rows.append(("Metrics", sep.join(meta)))
 
     lines = _kv_lines(rows, inner_w, st)
     if meter.phases:
@@ -935,6 +1010,276 @@ def _totals_panel(snapshot: SystemSnapshot, width: int, st: _Stylist, g: _Glyphs
     return _box(_kv_lines(rows, width - 4, st), width, st=st, title=st(f"{g.totals} Energy Totals", "bold", "white"), border="gray"), "gray"
 
 
+def _event_severity_style(severity: int | None, g: _Glyphs) -> tuple[str, tuple[str, ...]]:
+    if severity == 1:
+        return g.err, ("bold", "red")
+    if severity == 2:
+        return g.warn, ("bold", "yellow")
+    return g.info, ("cyan",)
+
+
+def _event_severity_colors(severity: int | None) -> tuple[str, str]:
+    if severity == 1:
+        return "red", "on_red"
+    if severity == 2:
+        return "yellow", "on_yellow"
+    return "cyan", "on_cyan"
+
+
+def _active_event_badge(severity: int | None, st: _Stylist, g: _Glyphs) -> str:
+    fg, bg = _event_severity_colors(severity)
+    if g.pragmatapro:
+        return _pill("ACTIVE", fg, bg, st, g)
+    if st.color:
+        return st(" ACTIVE ", "bold", "black", bg)
+    return "[ACTIVE]"
+
+
+def _fmt_event_time(ev_ts: datetime | None, ref_ts: datetime) -> str:
+    if ev_ts is None:
+        return "—"
+    ref_in_ev_tz = ref_ts.astimezone(ev_ts.tzinfo) if ev_ts.tzinfo else ref_ts
+    if ev_ts.date() == ref_in_ev_tz.date():
+        return ev_ts.strftime("%H:%M")
+    return ev_ts.strftime("%b %d %H:%M")
+
+
+def _fmt_event_duration(ev: ServiceEvent, ref_ts: datetime) -> str:
+    if ev.timestamp is None:
+        return "—"
+    if ev.active:
+        return fmt_duration(max(0, int((ref_ts - ev.timestamp).total_seconds())))
+    if ev.active_until is not None:
+        dur_sec = max(0, int((ev.active_until - ev.timestamp).total_seconds()))
+        return f"{dur_sec}s" if dur_sec < 60 else fmt_duration(dur_sec)
+    return "—"
+
+
+def _fmt_event_ago(ev: ServiceEvent, ref_ts: datetime) -> str:
+    if ev.timestamp is None:
+        return "—"
+    age_sec = max(0, int((ref_ts - ev.timestamp).total_seconds()))
+    return f"{fmt_duration(age_sec)} ago"
+
+
+def _events_table_lines(
+    active: list[ServiceEvent],
+    history: list[ServiceEvent],
+    total_history: int,
+    ref_ts: datetime,
+    width: int,
+    st: _Stylist,
+    g: _Glyphs,
+) -> list[str]:
+    """Render unified aligned table for highlighted active events and muted history."""
+    show_dur = width >= 86
+    show_when = width >= 60
+
+    all_events = [*active, *history]
+    code_cells: list[str] = []
+    raw_labels: list[str] = []
+    when_cells: list[str] = []
+    dur_cells: list[str] = []
+    status_cells: list[str] = []
+
+    for ev in all_events:
+        icon, styles = _event_severity_style(ev.severity, g)
+        fg, _ = _event_severity_colors(ev.severity)
+        when_s = _fmt_event_time(ev.timestamp, ref_ts)
+        dur_s = _fmt_event_duration(ev, ref_ts)
+        raw_labels.append(ev.label or f"Event {ev.event_id}")
+
+        if ev.active:
+            code_cells.append(st(f"{icon} {ev.code}", *styles))
+            when_cells.append(st(when_s, "white"))
+            dur_cells.append(st(dur_s, "bold", fg))
+            badge = _active_event_badge(ev.severity, st, g)
+            status_cells.append(badge if show_dur else (badge + st(f" {dur_s}", "bold", fg)))
+        else:
+            code_cells.append(st(icon, "dim", fg) + st(f" {ev.code}", "dim"))
+            when_cells.append(st(when_s, "dim"))
+            dur_cells.append(st(dur_s, "dim"))
+            status_cells.append(st(_fmt_event_ago(ev, ref_ts), "dim"))
+
+    if show_dur:
+        headers = ["Code", "Event", "When", "Dur", "Status"]
+        aligns = [False, False, True, True, True]
+        max_code = max(vis_len("Code"), *(vis_len(c) for c in code_cells))
+        max_when = max(vis_len("When"), *(vis_len(w) for w in when_cells))
+        max_dur = max(vis_len("Dur"), *(vis_len(d) for d in dur_cells))
+        max_status = max(vis_len("Status"), *(vis_len(s) for s in status_cells))
+        avail_label = max(12, width - max_code - max_when - max_dur - max_status - 8)
+    elif show_when:
+        headers = ["Code", "Event", "When", "Status"]
+        aligns = [False, False, True, True]
+        max_code = max(vis_len("Code"), *(vis_len(c) for c in code_cells))
+        max_when = max(vis_len("When"), *(vis_len(w) for w in when_cells))
+        max_status = max(vis_len("Status"), *(vis_len(s) for s in status_cells))
+        avail_label = max(12, width - max_code - max_when - max_status - 6)
+    else:
+        headers = ["Code", "Event", "Status"]
+        aligns = [False, False, True]
+        max_code = max(vis_len("Code"), *(vis_len(c) for c in code_cells))
+        max_status = max(vis_len("Status"), *(vis_len(s) for s in status_cells))
+        avail_label = max(10, width - max_code - max_status - 4)
+
+    rows: list[list[str]] = []
+    for ev, c, lbl, wh, du, stu in zip(
+        all_events, code_cells, raw_labels, when_cells, dur_cells, status_cells
+    ):
+        clipped = _truncate(lbl, avail_label)
+        ev_cell = st(clipped, "bold", "bright_white") if ev.active else st(clipped, "dim")
+        if show_dur:
+            rows.append([c, ev_cell, wh, du, stu])
+        elif show_when:
+            rows.append([c, ev_cell, wh, stu])
+        else:
+            rows.append([c, ev_cell, stu])
+
+    ncols = len(headers)
+    col_w = [vis_len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            col_w[i] = max(col_w[i], vis_len(cell))
+
+    min_gap = 2
+    total_min = sum(col_w) + min_gap * (ncols - 1)
+    if total_min <= width and ncols > 1:
+        # Absorb surplus space into the Event description column (index 1) so Code
+        # stays close to Event and right-aligned columns stay flush at the right edge.
+        col_w[1] += width - total_min
+        gaps = [min_gap] * (ncols - 1)
+    else:
+        gaps = [1] * (ncols - 1)
+
+    def fmt_row(cells: list[str]) -> str:
+        parts = [
+            _pad_left(cell, col_w[i]) if aligns[i] else _pad_right(cell, col_w[i])
+            for i, cell in enumerate(cells)
+        ]
+        line = parts[0]
+        for gap_w, part in zip(gaps, parts[1:]):
+            line += (" " * gap_w) + part
+        return _truncate(line, width)
+
+    out = [fmt_row([st(h, "dim") for h in headers]), st("─" * width, "gray")]
+    split_idx = len(active)
+    for idx, r in enumerate(rows):
+        if split_idx > 0 and history and idx == split_idx:
+            hist_lbl = (
+                f"Recent history ({len(history)} of {total_history})"
+                if total_history > len(history)
+                else f"Recent history ({len(history)})"
+            )
+            rem_dash = max(0, width - len(hist_lbl) - 4)
+            out.append(_truncate(st(f"┄┄ {hist_lbl} " + "┄" * rem_dash, "gray"), width))
+        out.append(fmt_row(r))
+    return out
+
+
+def _device_status_chip(dev: DeviceStatus, st: _Stylist, g: _Glyphs) -> str:
+    labels = {"inverter": "Inverter", "powermeter": "Meter", "battery": "Battery"}
+    name = labels.get(dev.device_type, dev.device_type.title())
+    if dev.status == 1:
+        return st(f"{g.ok} {name}", "green")
+    if dev.status == 2:
+        return st(f"{g.warn} {name}", "bold", "yellow")
+    if dev.status == 3:
+        return st(f"{g.err} {name}", "bold", "red")
+    return st(f"{g.info} {name}", "dim")
+
+
+def _subsystems_lines(devices: list[DeviceStatus], width: int, st: _Stylist, g: _Glyphs) -> list[str]:
+    if not devices:
+        return []
+    chips = st("  ·  ", "dim").join(_device_status_chip(d, st, g) for d in devices)
+    return _lr_line(st("Subsystems", "dim"), chips, width)
+
+
+def _events_panel(snapshot: SystemSnapshot, width: int, st: _Stylist, g: _Glyphs) -> tuple[list[str], str]:
+    inner_w = width - 4
+    active = snapshot.events
+    history = snapshot.event_history
+    devices = snapshot.devices
+    sub_lines = _subsystems_lines(devices, inner_w, st, g)
+
+    dev_border = (
+        "red" if any(d.status == 3 for d in devices)
+        else "yellow" if any(d.status == 2 for d in devices)
+        else None
+    )
+
+    if active:
+        if any(ev.severity == 1 for ev in active) or dev_border == "red":
+            border = "red"
+        elif any(ev.severity == 2 for ev in active) or dev_border == "yellow":
+            border = "yellow"
+        else:
+            border = "cyan"
+
+        max_hist = max(2, 5 - len(active))
+        shown_history = history[:max_hist]
+        prefix = [*sub_lines, ""] if sub_lines else []
+        lines = prefix + _events_table_lines(
+            active, shown_history, len(history), snapshot.timestamp, inner_w, st, g
+        )
+        title = st(f"{g.event} Events · {len(active)} Active", "bold", border)
+        return _box(lines, width, st=st, title=title, border=border), border
+
+    if snapshot.events_available or history:
+        border = dev_border or "gray"
+        title_color = border if dev_border else "white"
+        clear_left = st(f"{g.ok} ", "bold", "green") + st("No active events", "green")
+
+        if history:
+            shown_history = history[:5]
+            hist_lbl = (
+                f"Recent history ({len(shown_history)} of {len(history)})"
+                if len(history) > len(shown_history)
+                else f"Recent history ({len(shown_history)})"
+            )
+            status_lines = _lr_line(clear_left, st(hist_lbl, "dim"), inner_w)
+            lines = [
+                *sub_lines,
+                *status_lines,
+                "",
+                *_events_table_lines(
+                    [], shown_history, len(history), snapshot.timestamp, inner_w, st, g
+                ),
+            ]
+        else:
+            prefix = [*sub_lines, ""] if sub_lines else []
+            lines = prefix + [clear_left]
+
+        return _box(lines, width, st=st, title=st(f"{g.event} Events", "bold", title_color), border=border), border
+
+    if snapshot.inverter.error_code:
+        border = "red" if dev_border == "red" else "yellow"
+        prefix = [*sub_lines, ""] if sub_lines else []
+        lines = prefix + [
+            st(f"{g.warn} Error {snapshot.inverter.error_code}", "bold", "yellow")
+            + st("  (detailed events unavailable)", "dim")
+        ]
+        return (
+            _box(lines, width, st=st, title=st(f"{g.event} Events · 1 Active", "bold", border), border=border),
+            border,
+        )
+
+    border = dev_border or "gray"
+    title_color = border if dev_border else "white"
+    prefix = [*sub_lines, ""] if sub_lines else []
+    return (
+        _box(
+            prefix + [st("Events unavailable (GEN24 HTTP API).", "dim")],
+            width,
+            st=st,
+            title=st(f"{g.event} Events", "bold", title_color),
+            border=border,
+        ),
+        border,
+    )
+
+
 def _timing_panel(timings_ms: dict[str, float], width: int, st: _Stylist, g: _Glyphs) -> list[str]:
     text = st(f"{g.timing} ", "bold", "cyan") + st("  ·  ".join(f"{k} {v:.1f}ms" for k, v in timings_ms.items()), "dim")
     return _box([text], width, st=st, border="gray")
@@ -962,15 +1307,46 @@ def render_dashboard(
     out.extend(_header_panel(snapshot, w, st, g, watch_interval, tick))
     out.extend(_flow_panel(snapshot, w, st, g))
 
-    if w >= 92:
+    if w >= 140:
+        col_ws = _split_widths(w, 2, gap=1)
+        out.extend(_hstack([_battery_panel(snapshot.battery, col_ws[0], st, g), _inverter_panel(snapshot.inverter, col_ws[1], st, g)], col_ws, st))
+        bot_ws = _bottom_row_widths(w, gap=1)
+        out.extend(
+            _hstack(
+                [
+                    _meter_panel(snapshot.meter, bot_ws[0], st, g),
+                    _totals_panel(snapshot, bot_ws[1], st, g),
+                    _events_panel(snapshot, bot_ws[2], st, g),
+                ],
+                bot_ws,
+                st,
+            )
+        )
+    elif w >= 92:
         col_ws = _split_widths(w, 2, gap=1)
         out.extend(_hstack([_battery_panel(snapshot.battery, col_ws[0], st, g), _inverter_panel(snapshot.inverter, col_ws[1], st, g)], col_ws, st))
         out.extend(_hstack([_meter_panel(snapshot.meter, col_ws[0], st, g), _totals_panel(snapshot, col_ws[1], st, g)], col_ws, st))
+        if (
+            snapshot.events_available
+            or snapshot.events
+            or snapshot.event_history
+            or snapshot.devices
+            or snapshot.inverter.error_code
+        ):
+            out.extend(_events_panel(snapshot, w, st, g)[0])
     else:
         out.extend(_battery_panel(snapshot.battery, w, st, g)[0])
         out.extend(_inverter_panel(snapshot.inverter, w, st, g)[0])
         out.extend(_meter_panel(snapshot.meter, w, st, g)[0])
         out.extend(_totals_panel(snapshot, w, st, g)[0])
+        if (
+            snapshot.events_available
+            or snapshot.events
+            or snapshot.event_history
+            or snapshot.devices
+            or snapshot.inverter.error_code
+        ):
+            out.extend(_events_panel(snapshot, w, st, g)[0])
 
     if snapshot.warnings:
         wlines = [st(f"{g.warn} ", "bold", "yellow") + st(msg, "yellow") for msg in snapshot.warnings]
@@ -1041,6 +1417,13 @@ def render_compact(
     ) if x]
 
     lines = [line1, st("  ·  ".join(meta), "dim")]
+    if snapshot.events:
+        ev = snapshot.events[0]
+        ev_icon, ev_styles = _event_severity_style(ev.severity, g)
+        ev_msg = f"{ev_icon} {ev.code}" + (f" {ev.label}" if ev.label else "")
+        if len(snapshot.events) > 1:
+            ev_msg += f" (+{len(snapshot.events) - 1} more)"
+        lines.append(st(ev_msg, *ev_styles))
     if snapshot.warnings:
         lines.append(st(f"{g.warn} {snapshot.warnings[0]}", "yellow"))
     if show_timing and snapshot.timings_ms:
