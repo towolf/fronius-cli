@@ -140,6 +140,17 @@ class PowerFlow:
     def battery_discharge_w(self) -> float:
         return max(0.0, self.battery_w) if self.battery_w is not None else 0.0
 
+    @property
+    def grid_to_battery_w(self) -> float:
+        """Estimated AC power drawn from grid to charge the battery."""
+        if (
+            self.battery_charge_w >= 30.0
+            and self.load_w is not None
+            and self.grid_import_w > self.load_w + 30.0
+        ):
+            return self.grid_import_w - self.load_w
+        return 0.0
+
 
 @dataclass
 class InverterInfo:
@@ -216,6 +227,16 @@ class BatteryInfo:
         if cap is None or self.soc_pct is None:
             return None
         return cap * max(0.0, min(100.0, self.soc_pct)) / 100.0
+
+    @property
+    def usable_energy_wh(self) -> float | None:
+        """Stored energy above the configured minimum reserve (requires min_reserve_pct)."""
+        stored = self.stored_energy_wh
+        cap = self.usable_capacity_wh
+        if stored is None or cap is None or self.min_reserve_pct is None:
+            return None
+        reserve_wh = cap * max(0.0, min(100.0, self.min_reserve_pct)) / 100.0
+        return max(0.0, stored - reserve_wh)
 
     @property
     def health_pct(self) -> float | None:

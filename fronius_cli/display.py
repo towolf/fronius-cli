@@ -35,6 +35,7 @@ _CODES: dict[str, str] = {
     "reset": "0",
     "bold": "1",
     "dim": "2",
+    "reverse": "7",
     "black": "30",
     "red": "31",
     "green": "32",
@@ -492,18 +493,11 @@ def _progress_bar(
     return st("█" * full_cells + part, *fill_styles) + st("░" * empty_cells, "gray")
 
 
-def _pill(
-    label: str,
-    fg_color: str,
-    bg_color: str,
-    st: _Stylist,
-    g: _Glyphs,
-    text_color: str = "black",
-) -> str:
+def _pill(label: str, fg_color: str, bg_color: str, st: _Stylist, g: _Glyphs) -> str:
     """Render a Powerline rounded pill in PragmataPro mode, or plain dot badge otherwise."""
     if g.pragmatapro:
         if st.color:
-            return st(_PL_LEFT_SOLID, fg_color) + st(f" {label} ", "bold", text_color, bg_color) + st(_PL_RIGHT_SOLID, fg_color)
+            return st(_PL_LEFT_SOLID, fg_color) + st(f" {label} ", "bold", "reverse", fg_color) + st(_PL_RIGHT_SOLID, fg_color)
         return f"[{label}]"
     return st(f"● {label}", "bold", fg_color)
 
@@ -541,16 +535,15 @@ def _iso_styles(ohms: float | None) -> tuple[str, ...]:
 def _status_badge(inv: InverterInfo, st: _Stylist, g: _Glyphs) -> str:
     status = inv.status_text or "Unknown"
     low = status.lower()
-    text_color = "black"
     if low in ("running", "mppt"):
-        fg, bg, text_color = "green", "on_green", "bright_white"
+        fg, bg = "green", "on_green"
     elif low in ("error", "fault"):
         fg, bg = "red", "on_red"
     elif low in ("standby", "starting", "startup", "throttled", "service", "bootloading"):
         fg, bg = "yellow", "on_yellow"
     else:
         fg, bg = "gray", "on_gray"
-    badge = _pill(status.upper(), fg, bg, st, g, text_color=text_color)
+    badge = _pill(status.upper(), fg, bg, st, g)
     if inv.error_code:
         badge += " " + st(f"(Err {inv.error_code})", "bold", "red")
     return badge
@@ -858,6 +851,36 @@ def _battery_panel(batt: BatteryInfo | None, width: int, st: _Stylist, g: _Glyph
     return _box(lines, width, st=st, title=st(f"{b_icon} {title_name}", "bold", "cyan"), border="cyan"), "cyan"
 
 
+def _inverter_phase_powers(inv: InverterInfo) -> list[float | None]:
+    """Return per-phase active power (W), using measured values or estimating from V*I and AC output."""
+    phases = inv.phases
+    if not phases:
+        return []
+    if all(p.power_w is not None for p in phases):
+        return [p.power_w for p in phases]
+
+    apparent = [
+        (p.voltage_v * abs(p.current_a)) if (p.voltage_v is not None and p.current_a is not None) else None
+        for p in phases
+    ]
+    if inv.ac_power_w is not None and all(s is not None for s in apparent):
+        s_vals = [s for s in apparent if s is not None]
+        s_sum = sum(s_vals)
+        if s_sum > 0.0:
+            return [
+                p.power_w if p.power_w is not None else (inv.ac_power_w * (s / s_sum))
+                for p, s in zip(phases, s_vals)
+            ]
+        return [p.power_w if p.power_w is not None else 0.0 for p in phases]
+
+    pf_mag = abs(inv.power_factor) if (inv.power_factor is not None and abs(inv.power_factor) <= 1.0) else 1.0
+    sign = -1.0 if (inv.ac_power_w is not None and inv.ac_power_w < -0.5) else 1.0
+    return [
+        p.power_w if p.power_w is not None else (sign * s * pf_mag if s is not None else None)
+        for p, s in zip(phases, apparent)
+    ]
+
+
 def _inverter_panel(inv: InverterInfo, width: int, st: _Stylist, g: _Glyphs) -> tuple[list[str], str]:
     inner_w = width - 4
     lines: list[str] = []
@@ -923,8 +946,17 @@ def _inverter_panel(inv: InverterInfo, width: int, st: _Stylist, g: _Glyphs) -> 
 
     if inv.phases:
         lines.append("")
-        prows = [[st(p.phase, "dim"), fmt_num(p.voltage_v, "V", 1), fmt_num(p.current_a, "A", 2)] for p in inv.phases]
-        lines.extend(_table_lines(["Phase", "Voltage", "Current"], prows, [False, True, True], inner_w, st))
+        phase_powers = _inverter_phase_powers(inv)
+        prows = []
+        for p, pw in zip(inv.phases, phase_powers):
+            ps = ("cyan",) if (pw is not None and pw < -5.0) else ("white",) if (pw is not None and pw > 5.0) else ("dim",)
+            prows.append([
+                st(p.phase, "dim"),
+                fmt_num(p.voltage_v, "V", 1),
+                fmt_num(p.current_a, "A", 2),
+                st(fmt_power(pw), *ps),
+            ])
+        lines.extend(_table_lines(["Phase", "Voltage", "Current", "Power"], prows, [False, True, True, True], inner_w, st))
 
     return _box(lines, width, st=st, title=st(f"{g.sun} PV Strings & Inverter", "bold", "yellow"), border="yellow"), "yellow"
 
@@ -1031,7 +1063,7 @@ def _active_event_badge(severity: int | None, st: _Stylist, g: _Glyphs) -> str:
     if g.pragmatapro:
         return _pill("ACTIVE", fg, bg, st, g)
     if st.color:
-        return st(" ACTIVE ", "bold", "black", bg)
+        return st(" ACTIVE ", "bold", "reverse", fg)
     return "[ACTIVE]"
 
 
@@ -1309,7 +1341,7 @@ def render_dashboard(
 
     if w >= 140:
         col_ws = _split_widths(w, 2, gap=1)
-        out.extend(_hstack([_battery_panel(snapshot.battery, col_ws[0], st, g), _inverter_panel(snapshot.inverter, col_ws[1], st, g)], col_ws, st))
+        out.extend(_hstack([_inverter_panel(snapshot.inverter, col_ws[0], st, g), _battery_panel(snapshot.battery, col_ws[1], st, g)], col_ws, st))
         bot_ws = _bottom_row_widths(w, gap=1)
         out.extend(
             _hstack(
@@ -1324,7 +1356,7 @@ def render_dashboard(
         )
     elif w >= 92:
         col_ws = _split_widths(w, 2, gap=1)
-        out.extend(_hstack([_battery_panel(snapshot.battery, col_ws[0], st, g), _inverter_panel(snapshot.inverter, col_ws[1], st, g)], col_ws, st))
+        out.extend(_hstack([_inverter_panel(snapshot.inverter, col_ws[0], st, g), _battery_panel(snapshot.battery, col_ws[1], st, g)], col_ws, st))
         out.extend(_hstack([_meter_panel(snapshot.meter, col_ws[0], st, g), _totals_panel(snapshot, col_ws[1], st, g)], col_ws, st))
         if (
             snapshot.events_available
@@ -1335,8 +1367,8 @@ def render_dashboard(
         ):
             out.extend(_events_panel(snapshot, w, st, g)[0])
     else:
-        out.extend(_battery_panel(snapshot.battery, w, st, g)[0])
         out.extend(_inverter_panel(snapshot.inverter, w, st, g)[0])
+        out.extend(_battery_panel(snapshot.battery, w, st, g)[0])
         out.extend(_meter_panel(snapshot.meter, w, st, g)[0])
         out.extend(_totals_panel(snapshot, w, st, g)[0])
         if (
@@ -1358,6 +1390,27 @@ def render_dashboard(
     return "\n".join(out)
 
 
+def _wrap_segments(segments: list[str], sep: str, max_w: int) -> list[str]:
+    """Join styled segments with `sep`, wrapping cleanly at boundaries before exceeding `max_w`."""
+    if not segments:
+        return []
+    sep_w = vis_len(sep)
+    lines: list[str] = []
+    cur = segments[0]
+    cur_w = vis_len(cur)
+    for seg in segments[1:]:
+        seg_w = vis_len(seg)
+        if cur_w + sep_w + seg_w <= max_w:
+            cur += sep + seg
+            cur_w += sep_w + seg_w
+        else:
+            lines.append(cur)
+            cur = seg
+            cur_w = seg_w
+    lines.append(cur)
+    return lines
+
+
 def render_compact(
     snapshot: SystemSnapshot,
     *,
@@ -1370,6 +1423,7 @@ def render_compact(
 ) -> str:
     """Render a compact single-panel summary as a string."""
     w = max(60, width or terminal_width())
+    inner_w = w - 4
     st = _Stylist(color)
     g = _glyphs(pragmatapro)
     pf, inv, batt = snapshot.power_flow, snapshot.inverter, snapshot.battery
@@ -1377,8 +1431,36 @@ def render_compact(
     b_icon = _battery_icon(batt, g)
 
     sep = st("  │  ", "gray")
-    parts = [st(f"{pv_icon} PV ", "bold", "yellow") + st(fmt_power(pf.pv_w), "bold", "white")]
+    dot = st("  ·  ", "gray")
 
+    # Line 1: PV (+ MPPT split), Load, Grid
+    pv_part = st(f"{pv_icon} PV ", "bold", "yellow") + st(fmt_power(pf.pv_w), "bold", "white")
+    if inv.strings and any((s.power_w or 0.0) >= 1.0 for s in inv.strings):
+        mppt_parts = [
+            st(f"MPPT{s.index} ", "dim") + st(fmt_power(s.power_w), "yellow")
+            for s in inv.strings
+            if s.power_w is not None
+        ]
+        if mppt_parts:
+            pv_part += st(" (", "dim") + st(" / ", "gray").join(mppt_parts) + st(")", "dim")
+
+    line1_parts = [
+        pv_part,
+        st(f"{g.home} Load ", "bold", "magenta") + st(fmt_power(pf.load_w), "bold", "white"),
+    ]
+
+    if pf.grid_w is None:
+        line1_parts.append(st(f"{g.grid} Grid —", "dim"))
+    elif pf.grid_export_w >= 15:
+        line1_parts.append(st(f"{g.grid} Grid ▲ {fmt_power(pf.grid_export_w)} Export", "bold", "green"))
+    elif pf.grid_import_w >= 15:
+        line1_parts.append(st(f"{g.grid} Grid ▼ {fmt_power(pf.grid_import_w)} Import", "bold", "red"))
+    else:
+        line1_parts.append(st(f"{g.grid} Grid Balanced", "dim"))
+
+    lines = _wrap_segments(line1_parts, sep, inner_w)
+
+    # Line 2: All Battery telemetry + Autonomy & Self-use
     if batt is not None:
         b_s = st(f"{b_icon} ", "cyan")
         if batt.soc_pct is not None:
@@ -1391,32 +1473,44 @@ def render_compact(
             b_s += st(" Idle", "dim")
         if (eta := batt.eta_info) is not None:
             b_s += st(f" (~{fmt_duration(eta[1])} {eta[0]})", "dim")
-        parts.append(b_s)
+
+        batt_parts = [b_s]
+        if (stored := batt.stored_energy_wh) is not None:
+            b_energy = st(f"{stored / 1000.0:.1f} kWh", "cyan")
+            if batt.min_reserve_pct is not None:
+                if batt.min_reserve_pct > 0 and (usable := batt.usable_energy_wh) is not None:
+                    b_energy += st(f" ({usable / 1000.0:.1f} kWh usable, {batt.min_reserve_pct:.0f}% res)", "dim")
+                else:
+                    b_energy += st(f" ({batt.min_reserve_pct:.0f}% res)", "dim")
+            batt_parts.append(b_energy)
+        elif batt.min_reserve_pct is not None:
+            batt_parts.append(st(f"Reserve {batt.min_reserve_pct:.0f}%", "dim"))
+
+        if pf.grid_to_battery_w >= 30.0:
+            batt_parts.append(st(f"Grid {g.arrow} Batt {fmt_power(pf.grid_to_battery_w)}", "bold", "yellow"))
+        if batt.control_mode and batt.control_mode != "Auto":
+            batt_parts.append(st(batt.control_mode, "yellow"))
+
+        batt_lines = _wrap_segments(batt_parts, dot, inner_w)
     else:
-        parts.append(st(f"{b_icon} —", "dim"))
+        batt_lines = [st(f"{b_icon} —", "dim")]
 
-    parts.append(st(f"{g.home} Load ", "bold", "magenta") + st(fmt_power(pf.load_w), "bold", "white"))
+    ratio_parts: list[str] = []
+    if pf.autonomy_pct is not None:
+        auto_c = "green" if pf.autonomy_pct >= 50 else "white"
+        ratio_parts.append(st("Autonomy ", "dim") + st(f"{pf.autonomy_pct:.0f}%", auto_c))
+    if pf.self_consumption_pct is not None:
+        sc_c = "yellow" if pf.self_consumption_pct >= 50 else "white"
+        ratio_parts.append(st("Self-use ", "dim") + st(f"{pf.self_consumption_pct:.0f}%", sc_c))
+    if ratio_parts:
+        ratio_str = st(" · ", "gray").join(ratio_parts)
+        if vis_len(batt_lines[-1]) + vis_len(sep) + vis_len(ratio_str) <= inner_w:
+            batt_lines[-1] += sep + ratio_str
+        else:
+            batt_lines.append(ratio_str)
 
-    if pf.grid_w is None:
-        parts.append(st(f"{g.grid} Grid —", "dim"))
-    elif pf.grid_export_w >= 15:
-        parts.append(st(f"{g.grid} Grid ▲ {fmt_power(pf.grid_export_w)} Export", "bold", "green"))
-    elif pf.grid_import_w >= 15:
-        parts.append(st(f"{g.grid} Grid ▼ {fmt_power(pf.grid_import_w)} Import", "bold", "red"))
-    else:
-        parts.append(st(f"{g.grid} Grid Balanced", "dim"))
+    lines.extend(batt_lines)
 
-    line1 = sep.join(parts)
-
-    meta = [x for x in (
-        f"Autonomy {pf.autonomy_pct:.0f}%" if pf.autonomy_pct is not None else None,
-        f"Self-use {pf.self_consumption_pct:.0f}%" if pf.self_consumption_pct is not None else None,
-        f"Batt {g.temp}{batt.temperature_c:.1f}°C" if (batt is not None and batt.temperature_c is not None) else None,
-        f"Today {fmt_energy(inv.energy_day_wh)}" if inv.energy_day_wh is not None else None,
-        f"Total {fmt_energy(inv.energy_total_wh)}" if inv.energy_total_wh is not None else None,
-    ) if x]
-
-    lines = [line1, st("  ·  ".join(meta), "dim")]
     if snapshot.events:
         ev = snapshot.events[0]
         ev_icon, ev_styles = _event_severity_style(ev.severity, g)
@@ -1431,6 +1525,11 @@ def render_compact(
         lines.append(st(f"{g.timing} {t_str}", "dim", "cyan"))
 
     title = st(f"{pv_icon} {inv.model or 'Fronius GEN24'}", "bold", "yellow") + "  " + _status_badge(inv, st, g)
+    if pf.backup_mode:
+        title += "  " + _pill("BACKUP", "yellow", "on_yellow", st, g)
+    if inv.power_limit_enabled:
+        lim_lbl = f"LIMIT {inv.power_limit_pct:.0f}%" if inv.power_limit_pct is not None else "LIMIT"
+        title += "  " + _pill(lim_lbl, "yellow", "on_yellow", st, g)
     subtitle = (
         _source_label(snapshot, st, g)
         + st(f" · {snapshot.host} · {snapshot.timestamp.strftime('%H:%M:%S')}", "dim")

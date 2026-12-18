@@ -251,7 +251,7 @@ class TestCliAndDisplay(unittest.TestCase):
                 if color:
                     self.assertIn("\ue0b6", rendered)  # Powerline rounded pill left cap
                     self.assertIn("\ue0b4", rendered)  # Powerline rounded pill right cap
-                    self.assertIn("\x1b[1;97;42m RUNNING \x1b[0m", rendered)  # Bold white on green pill
+                    self.assertIn("\x1b[1;7;32m RUNNING \x1b[0m", rendered)  # Bold reverse green (cut-out text) pill
                 for line in rendered.splitlines():
                     self.assertEqual(vis_len(line), width, f"PragmataPro width mismatch at {width}: {line!r}")
 
@@ -396,6 +396,69 @@ class TestCliAndDisplay(unittest.TestCase):
         self.assertIn("\uf058", clear_out)  # fa-check-circle
         for line in clear_out.splitlines():
             self.assertEqual(vis_len(line), 182)
+
+    def test_compact_live_metrics_and_grid_charge(self) -> None:
+        snap = _sample_snapshot()
+        for width in (80, 100, 140):
+            for pragmatapro in (False, True):
+                for color in (False, True):
+                    out = render_compact(snap, width=width, color=color, pragmatapro=pragmatapro)
+                    for line in out.splitlines():
+                        self.assertEqual(vis_len(line), width, f"Compact width mismatch at {width}: {line!r}")
+
+        plain_140 = render_compact(snap, width=140, color=False, pragmatapro=False)
+        box_lines = plain_140.splitlines()
+        self.assertIn("PV 6.35 kW (MPPT1 3.83 kW / MPPT2 2.52 kW)", box_lines[1])
+        self.assertNotIn("Autonomy", box_lines[1])
+        self.assertIn("76.4%", box_lines[2])
+        self.assertIn("7.8 kWh (7.3 kWh usable, 5% res)", box_lines[2])
+        self.assertIn("Autonomy 100%", box_lines[2])
+        self.assertIn("Self-use 70%", box_lines[2])
+        self.assertNotIn("/10.2 kWh", plain_140)
+        self.assertNotIn("Grid charge", plain_140)
+        self.assertNotIn("25.4°C", plain_140)
+        self.assertNotIn("Total ", plain_140)
+
+        # Active grid-to-battery charging + backup/limit pills + control mode
+        snap.power_flow.pv_w = 0.0
+        snap.power_flow.load_w = 400.0
+        snap.power_flow.battery_w = -2800.0
+        snap.power_flow.grid_w = 3400.0
+        snap.power_flow.backup_mode = True
+        snap.inverter.power_limit_enabled = True
+        snap.inverter.power_limit_pct = 70.0
+        for s in snap.inverter.strings:
+            s.power_w = 0.0
+        assert snap.battery is not None
+        snap.battery.grid_charging_allowed = True
+        snap.battery.control_mode = "Charge Limit Active"
+
+        grid_chg = render_compact(snap, width=140, color=False, pragmatapro=False)
+        self.assertIn("Grid ➜ Batt 3.00 kW", grid_chg)
+        self.assertIn("Charge Limit Active", grid_chg)
+        self.assertIn("BACKUP", grid_chg)
+        self.assertIn("LIMIT 70%", grid_chg)
+        self.assertNotIn("MPPT1", grid_chg)  # hidden at night when PV strings are 0 W
+        for line in grid_chg.splitlines():
+            self.assertEqual(vis_len(line), 140)
+
+    def test_inverter_panel_computed_phase_power_column(self) -> None:
+        snap = _sample_snapshot()
+        # Sample snapshot has ac_power_w=3430 W across L1/L2/L3 (~1.14 kW each)
+        rendered = render_dashboard(snap, width=140, color=False, pragmatapro=False)
+        self.assertIn("1.14 kW", rendered)
+        for line in rendered.splitlines():
+            self.assertEqual(vis_len(line), 140)
+
+        # Negative AC power (grid-to-battery AC charging) preserves negative sign per phase
+        snap.inverter.ac_power_w = -2700.0
+        snap.inverter.phases = [
+            PhaseMetrics(phase="L1", voltage_v=230.0, current_a=4.0),
+            PhaseMetrics(phase="L2", voltage_v=230.0, current_a=4.0),
+            PhaseMetrics(phase="L3", voltage_v=230.0, current_a=4.0),
+        ]
+        rendered_neg = render_dashboard(snap, width=140, color=False, pragmatapro=False)
+        self.assertIn("-900 W", rendered_neg)
 
 
 if __name__ == "__main__":
