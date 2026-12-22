@@ -378,6 +378,43 @@ class TestSunSpecModbus(unittest.TestCase):
         self.assertIsNone(snap_no_meter.meter)
         self.assertTrue(any("Smart Meter" in w for w in snap_no_meter.warnings))
 
+    def test_idle_battery_reports_zero_dc_current(self) -> None:
+        fixed = [_i16_reg(-2), _i16_reg(-1), _i16_reg(0), _i16_reg(0), 0, 0, 4, 0]
+
+        def mod(mod_id: int, label: str, dca: int, dcv: int, dcw: int, dcwh: int) -> list[int]:
+            r = [0] * 20
+            r[0] = mod_id
+            r[1:9] = _str_regs(label, 8)
+            r[9] = dca
+            r[10] = dcv
+            r[11] = dcw
+            r[12:14] = _u32_regs(dcwh)
+            return r
+
+        idle_160 = (
+            fixed
+            + mod(1, "String 1", 0, 0, 0, 17420)
+            + mod(2, "String 2", 0, 0, 0, 11220)
+            + mod(3, "DC Charge", 0, 4120, 0, 8950)
+            + mod(4, "DC Discharge", 0, 4120, 0, 1120)
+        )
+        inv_map = _pack_sunspec_chain(
+            [
+                (1, _build_common_model("Fronius", "Symo GEN24 10.0 Plus", "1.35.4-1", "34281904")),
+                (113, _build_model_113_float()),
+                (160, idle_160),
+                (124, _build_model_124()),
+            ]
+        )
+        with _MockModbusServer({1: inv_map}) as srv:
+            client = SunSpecModbusClient(
+                "127.0.0.1", port=srv.port, meter_unit_id=0, timeout=2.0, cache=DiskCache(enabled=False)
+            )
+            snap = client.fetch_snapshot()
+        assert snap.battery is not None
+        self.assertEqual(snap.battery.power_w, 0.0)
+        self.assertEqual(snap.battery.current_dc_a, 0.0)
+
     def test_invalid_magic_raises(self) -> None:
         bad_map = {SUNSPEC_BASE_ADDR: 0x0000, SUNSPEC_BASE_ADDR + 1: 0x0000}
         with _MockModbusServer({1: bad_map}) as srv:

@@ -887,17 +887,39 @@ def _inverter_panel(inv: InverterInfo, width: int, st: _Stylist, g: _Glyphs) -> 
 
     if inv.strings:
         has_wh = any(s.energy_total_wh is not None for s in inv.strings)
-        hdrs = ["MPPT", "Voltage", "Current", "Power"] + (["Total"] if has_wh else [])
-        aligns = [False, True, True, True] + ([True] if has_wh else [])
+        has_pct = any(s.power_pct is not None for s in inv.strings)
+        compact_tbl = has_wh and has_pct and inner_w < 52
+        hdrs = ["MPPT", "Voltage", "Current", "Power"]
+        aligns = [False, True, True, True]
+        if has_pct:
+            hdrs.append("%" if compact_tbl else "% kWp")
+            aligns.append(True)
+        if has_wh:
+            hdrs.append("Total")
+            aligns.append(True)
         trows = []
         for s in inv.strings:
-            name = s.name.replace("PV String ", "String ") if has_wh else s.name
+            if compact_tbl:
+                name = f"S{s.index}"
+            else:
+                name = s.name.replace("PV String ", "String ") if (has_wh or has_pct) else s.name
+            name_cell = st(name, "bold", "yellow")
+            if has_pct and s.rated_power_w and s.rated_power_w > 0 and inner_w >= 66:
+                name_cell += st(f" ({round(s.rated_power_w / 1000.0, 3):g} kWp)", "dim")
             row = [
-                st(name, "bold", "yellow"),
+                name_cell,
                 fmt_num(s.voltage_v, "V", 1),
                 fmt_num(s.current_a, "A", 2),
                 st(fmt_power(s.power_w), "bold", "yellow"),
             ]
+            if has_pct:
+                pct = s.power_pct
+                if pct is None:
+                    row.append(st("—", "dim"))
+                else:
+                    pct_s = f"{pct:.0f}%" if (compact_tbl or pct >= 99.95) else f"{pct:.1f}%"
+                    pct_styles = ("yellow",) if pct >= 0.5 else ("dim",)
+                    row.append(st(pct_s, *pct_styles))
             if has_wh:
                 row.append(st(fmt_energy(s.energy_total_wh), "dim"))
             trows.append(row)
@@ -1436,11 +1458,15 @@ def render_compact(
     # Line 1: PV (+ MPPT split), Load, Grid
     pv_part = st(f"{pv_icon} PV ", "bold", "yellow") + st(fmt_power(pf.pv_w), "bold", "white")
     if inv.strings and any((s.power_w or 0.0) >= 1.0 for s in inv.strings):
-        mppt_parts = [
-            st(f"MPPT{s.index} ", "dim") + st(fmt_power(s.power_w), "yellow")
-            for s in inv.strings
-            if s.power_w is not None
-        ]
+        mppt_parts = []
+        for s in inv.strings:
+            if s.power_w is None:
+                continue
+            part = st(f"MPPT{s.index} ", "dim") + st(fmt_power(s.power_w), "yellow")
+            if s.power_pct is not None:
+                pct_s = f"{s.power_pct:.0f}%" if s.power_pct >= 99.95 else f"{s.power_pct:.1f}%"
+                part += st(f" {pct_s}", "dim")
+            mppt_parts.append(part)
         if mppt_parts:
             pv_part += st(" (", "dim") + st(" / ", "gray").join(mppt_parts) + st(")", "dim")
 
@@ -1578,6 +1604,12 @@ def render_config_panel(
     """Render resolved CLI configuration."""
     w = max(60, min(90, width or terminal_width()))
     st = _Stylist(color)
+    mppt_str = (
+        " · ".join(f"MPPT{i} {v:g} kWp" for i, v in enumerate(cfg.mppt_kwp, start=1))
+        + f" ({round(sum(cfg.mppt_kwp), 4):g} kWp)"
+        if cfg.mppt_kwp
+        else "(not set)"
+    )
     rows = [
         ("Config file", f"{config_path} ({'exists' if config_path.is_file() else 'not saved yet'})"),
         ("Cache file", f"{cache_path} ({'exists' if cache_path.is_file() else 'empty'})"),
@@ -1590,7 +1622,9 @@ def render_config_panel(
         ("Meter Unit ID", str(cfg.meter_unit_id)),
         ("Timeout", f"{cfg.timeout:g}s"),
         ("Watch Interval", f"{cfg.interval:g}s"),
+        ("Solar API Interval", f"{cfg.solar_interval:g}s"),
         ("PragmataPro Mode", "enabled" if cfg.pragmatapro else "disabled"),
+        ("MPPT Capacity", mppt_str),
     ]
     lines = _kv_lines([(k, st(v, "bold", "white")) for k, v in rows], w - 4, st)
     return "\n".join(_box(lines, w, st=st, title=st("fronius-cli Configuration", "bold", "cyan"), border="cyan"))

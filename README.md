@@ -6,7 +6,7 @@ Uses only Python's standard library (Python 3.11+) — **no virtualenv or `pip i
 
 ## Features
 
-- **Fast hybrid `--source both` (~80 ms network time):** Runs cached SunSpec Modbus TCP in parallel with the two fast Solar API v1 endpoints (`PowerFlow` + `Storage`) so you get every BYD, inverter, 3-phase, Smart Meter, and lifetime counter without hitting the slow GEN24 CGI endpoints.
+- **Fast hybrid `--source both`:** Uses cached SunSpec Modbus TCP as the primary live source on every tick and refreshes Solar API v1 / GEN24 HTTP metadata & events (`PowerFlow`, `Storage`, `/api/status/*`) only every **60 s** in `--watch` mode (`--solar-interval`), keeping high-frequency refreshes fast while taking HTTP load off the GEN24's embedded web server.
 - **Pure-Python SunSpec Modbus TCP:** Dynamic SunSpec discovery supporting both **Float** (`113` / `213`) and **Int+SF** (`103` / `203`) maps, **Model 160** (PV strings + per-string lifetime kWh + battery charge/discharge lifetime kWh), **Model 124** (BYD min reserve %, control mode, limits), and Smart Meter on Unit ID `200`.
 - **Fronius Solar API v1:** HTTP/1.1 keep-alive client with automatic Modbus fallback (`--source auto`), BYD cell temperature & exact capacity/ETA, and `BackupMode`.
 - **Zero-dependency terminal UI:** Rounded Unicode box layout with plain monochrome Unicode symbols (no color emojis), smooth 1/8th-cell fractional progress bars, responsive 2-column / 1-column layout, `--compact` mode, `--watch` live refresh with persistent sockets, `--timing`, and `--json` / NDJSON output.
@@ -31,13 +31,15 @@ Daily usage:
 
 ```bash
 fronius                  # One-shot dashboard using saved config
-fronius -w               # Live refresh every 2s (reuses TCP/HTTP sockets)
+fronius -w               # Live refresh every 2s (Modbus every 2s; Solar API every 60s in --source both)
 fronius -w -i 5          # Live refresh every 5s
+fronius -w --solar-interval 120  # Refresh Solar API metadata every 120s in --source both
 fronius -c               # Compact single-panel summary
 fronius --json           # Machine-readable JSON (NDJSON with -w)
 fronius --timing         # Show per-call latency breakdown
 fronius --no-cache       # Force a fresh SunSpec register scan & metadata refresh
 fronius --pragmatapro --save-config   # Enable PragmataPro glyphs, capsule bars & Powerline pills
+fronius --mppt-kwp 5.915,5.005 --save-config  # Set per-MPPT installed kWp for % utilization
 ```
 
 ## GEN24 Setup Notes
@@ -53,7 +55,7 @@ Static metadata (`GetInverterInfo`, SunSpec Model 1) and discovered SunSpec regi
 
 ## Environment Variables
 
-`FRONIUS_HOST`, `FRONIUS_SOURCE`, `FRONIUS_SCHEME`, `FRONIUS_MODBUS_PORT`, `FRONIUS_TIMEOUT`, `FRONIUS_INTERVAL`, `FRONIUS_PRAGMATAPRO`, `NO_COLOR`.
+`FRONIUS_HOST`, `FRONIUS_SOURCE`, `FRONIUS_SCHEME`, `FRONIUS_MODBUS_PORT`, `FRONIUS_TIMEOUT`, `FRONIUS_INTERVAL`, `FRONIUS_SOLAR_INTERVAL`, `FRONIUS_PRAGMATAPRO`, `FRONIUS_MPPT_KWP`, `NO_COLOR`.
 
 ## Running Tests
 

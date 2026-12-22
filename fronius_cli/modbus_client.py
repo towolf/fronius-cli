@@ -585,15 +585,21 @@ def _decode_mppt_model(
             batt_dc["charge_wh"] = dcwh
             if dcv is not None and dcv > 0:
                 batt_dc["voltage_v"] = dcv
-            if dca is not None and dca > 0:
-                batt_dc["current_a"] = -dca
+            if dca is not None:
+                if dca > 0:
+                    batt_dc["current_a"] = -dca
+                elif batt_dc["current_a"] is None:
+                    batt_dc["current_a"] = 0.0
         elif is_discharge:
             batt_dc["discharge_w"] = dcw
             batt_dc["discharge_wh"] = dcwh
             if dcv is not None and dcv > 0 and batt_dc["voltage_v"] is None:
                 batt_dc["voltage_v"] = dcv
-            if dca is not None and dca > 0:
-                batt_dc["current_a"] = dca
+            if dca is not None:
+                if dca > 0:
+                    batt_dc["current_a"] = dca
+                elif batt_dc["current_a"] is None:
+                    batt_dc["current_a"] = 0.0
         else:
             name = id_str or f"PV String {len(strings) + 1}"
             if dcw is None and dcv is not None and dca is not None:

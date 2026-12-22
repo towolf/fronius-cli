@@ -90,8 +90,15 @@ class MpptString:
     voltage_v: float | None = None
     current_a: float | None = None
     power_w: float | None = None
+    rated_power_w: float | None = None
     energy_total_wh: float | None = None
     status: str | None = None
+
+    @property
+    def power_pct(self) -> float | None:
+        if self.power_w is None or self.rated_power_w is None or self.rated_power_w <= 0:
+            return None
+        return (self.power_w / self.rated_power_w) * 100.0
 
 
 @dataclass
@@ -382,6 +389,9 @@ class SystemSnapshot:
                 ev_dict["severity_text"] = ev.severity_text
         for dev, dev_dict in zip(self.devices, data.get("devices", [])):
             dev_dict["status_text"] = dev.status_text
+        for s, s_dict in zip(self.inverter.strings, data["inverter"].get("strings", [])):
+            pct = s.power_pct
+            s_dict["power_pct"] = round(pct, 1) if pct is not None else None
         data["power_flow"]["grid_import_w"] = round(self.power_flow.grid_import_w, 2)
         data["power_flow"]["grid_export_w"] = round(self.power_flow.grid_export_w, 2)
         data["power_flow"]["battery_charge_w"] = round(self.power_flow.battery_charge_w, 2)

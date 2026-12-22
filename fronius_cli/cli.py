@@ -12,7 +12,13 @@ from typing import Sequence
 from fronius_cli import __version__
 from fronius_cli.cache import default_cache_path
 from fronius_cli.collector import CollectionError, Collector
-from fronius_cli.config import VALID_SCHEMES, VALID_SOURCES, CliConfig, default_config_path
+from fronius_cli.config import (
+    VALID_SCHEMES,
+    VALID_SOURCES,
+    CliConfig,
+    default_config_path,
+    parse_mppt_kwp,
+)
 from fronius_cli.display import (
     render_compact,
     render_config_panel,
@@ -56,6 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refresh interval in seconds for --watch mode (default: 2.0)",
     )
     parser.add_argument(
+        "--solar-interval",
+        type=float,
+        default=None,
+        help="Solar API metadata refresh interval in seconds for --source both --watch (default: 60.0)",
+    )
+    parser.add_argument(
         "-c",
         "--compact",
         action="store_true",
@@ -88,6 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Enable PragmataPro special glyphs, capsule bars, Powerline pills & ligatures",
     )
+    parser.add_argument(
+        "--mppt-kwp",
+        type=str,
+        default=None,
+        help="Comma-separated installed peak power in kWp per MPPT (e.g. 5.915,5.005)",
+    )
     parser.add_argument("--config", type=Path, default=None, help=f"Config file path (default: {default_config_path()})")
     parser.add_argument("--save-config", action="store_true", help="Save resolved connection settings to config file")
     parser.add_argument("--show-config", action="store_true", help="Display resolved configuration and exit")
@@ -107,23 +125,33 @@ def resolve_config(args: argparse.Namespace) -> CliConfig:
         "scheme",
         "timeout",
         "interval",
+        "solar_interval",
         "pragmatapro",
     ):
         val = getattr(args, attr)
         if val is not None:
             setattr(cfg, attr, val.strip() if isinstance(val, str) else val)
+    if args.mppt_kwp is not None:
+        cfg.mppt_kwp = parse_mppt_kwp(args.mppt_kwp)
     return cfg
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    cfg = resolve_config(args)
+    try:
+        cfg = resolve_config(args)
+    except ValueError as exc:
+        print(f"Error: invalid --mppt-kwp value ({exc}). Example: --mppt-kwp 5.915,5.005", file=sys.stderr)
+        return 2
     config_path = args.config or default_config_path()
     use_color = (not args.no_color) and supports_color(sys.stdout)
     err_color = (not args.no_color) and supports_color(sys.stderr)
 
     if args.interval is not None and args.interval <= 0:
         print("Error: --interval must be greater than 0.", file=sys.stderr)
+        return 2
+    if args.solar_interval is not None and args.solar_interval < 0:
+        print("Error: --solar-interval must be 0 or greater.", file=sys.stderr)
         return 2
     if args.timeout is not None and args.timeout <= 0:
         print("Error: --timeout must be greater than 0.", file=sys.stderr)

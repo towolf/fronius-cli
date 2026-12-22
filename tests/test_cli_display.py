@@ -176,7 +176,11 @@ class TestCliAndDisplay(unittest.TestCase):
                             "both",
                             "--modbus-port",
                             "1502",
+                            "--solar-interval",
+                            "45",
                             "--pragmatapro",
+                            "--mppt-kwp",
+                            "5.915,5.005",
                             "--config",
                             str(cfg_file),
                             "--save-config",
@@ -186,22 +190,36 @@ class TestCliAndDisplay(unittest.TestCase):
                     )
                 self.assertEqual(rc, 0)
                 self.assertTrue(cfg_file.is_file())
+                self.assertIn("Solar API Interval", buf.getvalue())
+                self.assertIn("45s", buf.getvalue())
+                self.assertIn("MPPT1 5.915 kWp · MPPT2 5.005 kWp (10.92 kWp)", buf.getvalue())
 
                 loaded = CliConfig.load(cfg_file)
                 self.assertEqual(loaded.host, "192.168.1.50")
                 self.assertEqual(loaded.source, "both")
                 self.assertEqual(loaded.modbus_port, 1502)
+                self.assertEqual(loaded.solar_interval, 45.0)
                 self.assertIs(loaded.pragmatapro, True)
+                self.assertEqual(loaded.mppt_kwp, [5.915, 5.005])
 
             with patch.dict(
                 os.environ,
-                {**clean_env, "FRONIUS_HOST": "10.0.0.99", "FRONIUS_SOURCE": "modbus", "FRONIUS_PRAGMATAPRO": "0"},
+                {
+                    **clean_env,
+                    "FRONIUS_HOST": "10.0.0.99",
+                    "FRONIUS_SOURCE": "modbus",
+                    "FRONIUS_SOLAR_INTERVAL": "90",
+                    "FRONIUS_PRAGMATAPRO": "0",
+                    "FRONIUS_MPPT_KWP": "6.0, 4.5",
+                },
                 clear=True,
             ):
                 loaded_env = CliConfig.load(cfg_file)
                 self.assertEqual(loaded_env.host, "10.0.0.99")
                 self.assertEqual(loaded_env.source, "modbus")
+                self.assertEqual(loaded_env.solar_interval, 90.0)
                 self.assertIs(loaded_env.pragmatapro, False)
+                self.assertEqual(loaded_env.mppt_kwp, [6.0, 4.5])
 
     def test_plain_mode_has_no_color_emojis_and_aligns_exact(self) -> None:
         snap = _sample_snapshot()
@@ -459,6 +477,46 @@ class TestCliAndDisplay(unittest.TestCase):
         ]
         rendered_neg = render_dashboard(snap, width=140, color=False, pragmatapro=False)
         self.assertIn("-900 W", rendered_neg)
+
+    def test_mppt_kwp_percentage_dashboard_compact_and_json(self) -> None:
+        snap = _sample_snapshot()
+        snap.inverter.strings[0].rated_power_w = 5915.0  # 3825.2 / 5915 = 64.7%
+        snap.inverter.strings[1].rated_power_w = 5005.0  # 2522.1 / 5005 = 50.4%
+
+        as_dict = snap.to_dict()
+        self.assertEqual(as_dict["inverter"]["strings"][0]["rated_power_w"], 5915.0)
+        self.assertEqual(as_dict["inverter"]["strings"][0]["power_pct"], 64.7)
+        self.assertEqual(as_dict["inverter"]["strings"][1]["power_pct"], 50.4)
+
+        for width in (80, 92, 100, 116, 140, 182):
+            for pragmatapro in (False, True):
+                for color in (False, True):
+                    dash = render_dashboard(snap, width=width, color=color, pragmatapro=pragmatapro)
+                    for line in dash.splitlines():
+                        self.assertEqual(vis_len(line), width, f"MPPT % width mismatch at {width}: {line!r}")
+
+        wide = render_dashboard(snap, width=140, color=False, pragmatapro=False)
+        self.assertIn("% kWp", wide)
+        self.assertIn("String 1 (5.915 kWp)", wide)
+        self.assertIn("String 2 (5.005 kWp)", wide)
+        self.assertIn("64.7%", wide)
+        self.assertIn("50.4%", wide)
+
+        narrow_2col = render_dashboard(snap, width=92, color=False, pragmatapro=False)
+        self.assertIn("65%", narrow_2col)
+        self.assertIn("50%", narrow_2col)
+
+        compact = render_compact(snap, width=140, color=False, pragmatapro=False)
+        self.assertIn("PV 6.35 kW (MPPT1 3.83 kW 64.7% / MPPT2 2.52 kW 50.4%)", compact)
+        for line in compact.splitlines():
+            self.assertEqual(vis_len(line), 140)
+
+    def test_cli_invalid_mppt_kwp_returns_2(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = main(["192.168.1.50", "--mppt-kwp", "5.915,-1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid --mppt-kwp", err.getvalue())
 
 
 if __name__ == "__main__":
